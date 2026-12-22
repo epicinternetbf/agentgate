@@ -1,54 +1,161 @@
-"""SQLite audit log: every intercepted action and its verdict."""
+"""SQLite audit logger for AgentGate (Milestone 2).
+
+Zero-setup: Python's built-in ``sqlite3``, one file at
+``data/audit_logs.db`` (relative to the repository root, created
+automatically). Override with the ``AGENTGATE_AUDIT_DB`` environment
+variable -- the test suite uses that to avoid touching real logs.
+
+Every /evaluate call is recorded, including BLOCKs: the audit trail
+of what an agent *tried* to do is the interesting part. Payloads are
+stored as JSON, so treat the DB file as sensitive -- ``data/`` is
+gitignored, and the /logs endpoint must not be exposed unauthenticated.
+
+Usage:
+    from src.logger import log_decision, get_recent_logs, get_stats
+    audit_id = log_decision(agent_id, action, payload, verdict)
+"""
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
-import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DB_PATH = ROOT / "data" / "audit_logs.db"
+
+# Cap stored payloads so a runaway agent can't bloat the DB with
+# megabyte tool calls; the verdict fields are always stored in full.
+_MAX_PAYLOAD_CHARS = 10_000
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp     TEXT NOT NULL,
+    agent_id      TEXT,
+    action        TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    decision      TEXT NOT NULL,
+    rule_id       TEXT,
+    severity      TEXT,
+    reason        TEXT,
+    evaluation_ms REAL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_decision ON audit_logs(decision);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp);
+"""
 
 
 class AuditLogger:
-    def __init__(self, db_path: str | Path = "agentgate_audit.db"):
-        self.db_path = str(db_path)
+    """Thread-safe SQLite audit logger (one connection per operation)."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(
+            db_path or os.environ.get("AGENTGATE_AUDIT_DB", DEFAULT_DB_PATH)
+        )
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         with self._connect() as conn:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS audit_log (
-                       id INTEGER PRIMARY KEY AUTOINCREMENT,
-                       ts REAL NOT NULL, action TEXT NOT NULL,
-                       payload TEXT NOT NULL, decision TEXT NOT NULL,
-                       rule_id TEXT, severity TEXT, message TEXT,
-                       latency_ms REAL)"""
-            )
+            conn.executescript(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def log(self, action: str, payload: dict, verdict: dict) -> None:
+    def log_decision(
+        self, agent_id: str, action: str, payload: dict, verdict: dict
+    ) -> int:
+        """Record one verdict; returns the new audit row ID."""
+        payload_json = json.dumps(payload, default=str)
+        if len(payload_json) > _MAX_PAYLOAD_CHARS:
+            payload_json = payload_json[:_MAX_PAYLOAD_CHARS] + "...[truncated]"
         with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO audit_log (ts, action, payload, decision,"
-                " rule_id, severity, message, latency_ms)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            cursor = conn.execute(
+                "INSERT INTO audit_logs (timestamp, agent_id, action,"
+                " payload_json, decision, rule_id, severity, reason,"
+                " evaluation_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    time.time(),
+                    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    agent_id,
                     action,
-                    json.dumps(payload, default=str)[:4000],
+                    payload_json,
                     verdict.get("decision"),
                     verdict.get("rule_id"),
                     verdict.get("severity"),
                     verdict.get("reason") or verdict.get("message"),
-                    verdict.get("evaluation_ms", verdict.get("latency_ms")),
+                    verdict.get("evaluation_ms"),
                 ),
             )
+            return int(cursor.lastrowid)
 
-    def recent(self, limit: int = 100) -> list[dict]:
-        limit = max(1, min(limit, 1000))
+    def get_recent_logs(
+        self, limit: int = 50, decision: str | None = None
+    ) -> list[dict]:
+        """Most recent audit rows first, optionally filtered by decision."""
+        limit = max(1, min(int(limit), 500))
+        query = "SELECT * FROM audit_logs"
+        params: list[Any] = []
+        if decision:
+            query += " WHERE decision = ?"
+            params.append(decision.upper())
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_stats(self) -> dict:
+        """Summary counts and block rate across all recorded decisions."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+                "SELECT decision, COUNT(*) AS n FROM audit_logs GROUP BY decision"
             ).fetchall()
-        return [dict(row) for row in rows]
+        counts = {row["decision"]: row["n"] for row in rows}
+        total = sum(counts.values())
+        blocked = counts.get("BLOCK", 0)
+        return {
+            "total_requests": total,
+            "allowed_count": counts.get("ALLOW", 0),
+            "blocked_count": blocked,
+            "approval_required_count": counts.get("REQUIRE_APPROVAL", 0),
+            "block_rate_percent": round(100 * blocked / total, 2) if total else 0.0,
+        }
+
+    # Backwards-compatible aliases (pre-Milestone-2 dashboard code).
+    def log(self, action: str, payload: dict, verdict: dict) -> int:
+        return self.log_decision(
+            str(payload.get("agent_id", "unknown-agent")), action, payload, verdict
+        )
+
+    def recent(self, limit: int = 100) -> list[dict]:
+        return self.get_recent_logs(limit)
+
+
+_default_logger: AuditLogger | None = None
+_default_lock = threading.Lock()
+
+
+def _logger() -> AuditLogger:
+    global _default_logger
+    if _default_logger is None:
+        with _default_lock:
+            if _default_logger is None:
+                _default_logger = AuditLogger()
+    return _default_logger
+
+
+def log_decision(agent_id: str, action: str, payload: dict, verdict: dict) -> int:
+    """Record one verdict in the default audit DB; returns the row ID."""
+    return _logger().log_decision(agent_id, action, payload, verdict)
+
+
+def get_recent_logs(limit: int = 50, decision: str | None = None) -> list[dict]:
+    return _logger().get_recent_logs(limit, decision)
+
+
+def get_stats() -> dict:
+    return _logger().get_stats()

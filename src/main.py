@@ -9,25 +9,28 @@ Endpoints
     GET  /health                        status + loaded policy count
     GET  /policies                      currently loaded YAML policies
     POST /evaluate                      verdict for a proposed tool call
+                                        (logged to SQLite; returns audit_id)
+    GET  /logs?limit=50&decision=BLOCK  recent audit log entries
+    GET  /stats                         decision counts + block rate
     GET  /approvals                     pending human approvals
     POST /approvals/{id}/approve|reject decide a pending approval
-    GET  /audit                         recent audit log entries
+    GET  /audit                         alias of /logs (dashboard)
     GET  /                              dashboard
 
 IMPORTANT: /evaluate only returns a verdict -- it never executes SQL
 or shell commands. Your tool layer must enforce the verdict: execute
 only on ALLOW, or on REQUIRE_APPROVAL after a human approves, and
 always inside a sandbox. Bind to localhost (or put real auth in
-front) before exposing this anywhere; there is no auth in Milestone 1.
+front) before exposing this anywhere; there is no auth yet, and
+/logs contains the payloads agents proposed.
 """
 from __future__ import annotations
 
-import os
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -39,9 +42,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 engine = PolicyEngine()
 approvals = ApprovalQueue()
-audit = AuditLogger(os.environ.get("AGENTGATE_AUDIT_DB", ROOT / "agentgate_audit.db"))
+audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
 
-app = FastAPI(title="AgentGate", version="0.1.0")
+app = FastAPI(title="AgentGate", version="0.2.0")
 
 
 class EvaluateRequest(BaseModel):
@@ -71,15 +74,28 @@ def policies() -> dict:
 @app.post("/evaluate")
 def evaluate(req: EvaluateRequest) -> dict:
     verdict = engine.evaluate(req.action, req.payload)
-    audit.log(req.action, {"agent_id": req.agent_id, **req.payload}, verdict)
+    audit_id = audit.log_decision(req.agent_id, req.action, req.payload, verdict)
 
-    result = {"agent_id": req.agent_id, **verdict}
+    result = {"agent_id": req.agent_id, "audit_id": audit_id, **verdict}
     if verdict["decision"] == REQUIRE_APPROVAL:
         item = approvals.create(
             req.action, req.payload, verdict["rule_id"], verdict["reason"]
         )
         result["approval_id"] = item.id
     return result
+
+
+@app.get("/logs")
+def logs(
+    limit: int = Query(50, ge=1, le=500),
+    decision: Literal["ALLOW", "BLOCK", "REQUIRE_APPROVAL"] | None = None,
+) -> list[dict]:
+    return audit.get_recent_logs(limit=limit, decision=decision)
+
+
+@app.get("/stats")
+def stats() -> dict:
+    return audit.get_stats()
 
 
 @app.get("/approvals")
@@ -104,8 +120,8 @@ def reject(approval_id: str) -> dict:
 
 
 @app.get("/audit")
-def audit_log(limit: int = 100) -> list[dict]:
-    return audit.recent(limit)
+def audit_log(limit: int = Query(100, ge=1, le=500)) -> list[dict]:
+    return audit.get_recent_logs(limit=limit)
 
 
 @app.get("/", response_class=HTMLResponse)

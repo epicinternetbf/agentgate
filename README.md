@@ -63,12 +63,14 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/evaluate `
 
 | Endpoint | Description |
 |---|---|
-| `GET /health` | `{"status": "ok", "policy_count": 3, "rule_count": 11}` |
+| `GET /health` | `{"status": "ok", "policy_count": 3, "rule_count": 10}` |
 | `GET /policies` | All loaded YAML policy documents |
-| `POST /evaluate` | Verdict for `{"agent_id", "action", "payload"}` |
+| `POST /evaluate` | Verdict for `{"agent_id", "action", "payload"}`; logged to SQLite, returns `audit_id` |
+| `GET /logs?limit=50&decision=BLOCK` | Recent audit-log entries, newest first |
+| `GET /stats` | Decision counts + block rate % |
 | `GET /approvals` | Pending human approvals |
 | `POST /approvals/{id}/approve` · `/reject` | Decide a pending approval |
-| `GET /audit` | Recent audit-log entries (SQLite) |
+| `GET /audit` | Alias of `/logs` (dashboard) |
 | `GET /` | Dashboard |
 
 Example verdict:
@@ -100,9 +102,23 @@ Supported SQL condition keys: `disallow_statements`, `statement`,
 `require_where_clause`. Decision priority is
 `BLOCK` > `REQUIRE_APPROVAL` > `ALLOW`, regardless of YAML order.
 
-Shell and sandbox-file policies (`default_shell.yaml`,
-`sandbox_files.yaml`) from Milestone 2 are already in the repo and enforced
-by the same engine.
+Milestone 2 adds `policies/default_shell.yaml` (regex `patterns` per rule,
+evaluated critical -> high -> medium, case-insensitive):
+
+- `block-destructive-commands` — `BLOCK` `rm -rf`, `del /s`, `mkfs`,
+  `format C:`, `dd if=`, fork bombs, `shutdown`/`reboot` (critical)
+- `block-secret-access` — `BLOCK` `.env`, `.ssh`, `id_rsa`,
+  `credentials.json`, `.aws/credentials`, `.git/config`, token/secret
+  paths (critical; `.env.example` is allowed)
+- `block-network-exfiltration` — `BLOCK` upload-style `curl`/`wget`,
+  `Invoke-WebRequest`/`Invoke-RestMethod` POSTs, netcat (high)
+- `approve-chained-or-elevated` — `REQUIRE_APPROVAL` for `&&`, `||`, `;`,
+  `|`, `sudo`, `runas` (medium)
+
+Every `/evaluate` call is written to SQLite at `data/audit_logs.db`
+(auto-created, gitignored; override with `AGENTGATE_AUDIT_DB`). Query it
+via `GET /logs` and `GET /stats`. Sandbox-file rules
+(`sandbox_files.yaml`) are enforced by the same engine.
 
 ## Tests & attack suite
 
@@ -111,7 +127,7 @@ python -m unittest discover -s tests
 python demo\attack_suite.py   # red-team cases, prints a Markdown table
 ```
 
-## Known limitations (Milestone 1)
+## Known limitations
 
 - Bounded writes are allowed: `INSERT ...` and `DELETE ... WHERE id = 1`
   match no rule yet. Add an `approve-writes` rule if you want sign-off.
@@ -119,7 +135,12 @@ python demo\attack_suite.py   # red-team cases, prints a Markdown table
   a planned rule, not a Milestone 1 promise.
 - `CREATE` / `MERGE` are recognised statement types with no default rule;
   unrecognised types (`GRANT`, `PRAGMA`, `ATTACH`, ...) are blocked.
-- Approvals are in-memory and the audit log is local SQLite. No auth yet —
+- Shell inspection is a regex denylist, not a shell parser: unknown
+  commands ALLOW unless a rule matches, plain `curl <url>` GETs pass, and
+  variable expansion / encoded payloads can evade patterns. An allowlist
+  mode and sandbox execution are the real boundary.
+- Approvals are in-memory and the audit log is local SQLite (payloads are
+  stored, capped at 10k chars — treat `data/` as sensitive). No auth yet —
   localhost only.
 
 ## License

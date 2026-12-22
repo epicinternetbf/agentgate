@@ -23,17 +23,18 @@ from typing import Any
 
 import yaml
 
-from .inspectors.shell_inspector import inspect_shell
+from .inspectors.shell_inspector import (
+    SUPPORTED_CONDITIONS as SHELL_CONDITIONS,
+)
+from .inspectors.shell_inspector import evaluate_shell
 from .inspectors.sql_inspector import SUPPORTED_CONDITIONS, evaluate_sql
 
 ALLOW, BLOCK, REQUIRE_APPROVAL = "ALLOW", "BLOCK", "REQUIRE_APPROVAL"
 DECISIONS = {ALLOW, BLOCK, REQUIRE_APPROVAL}
 KNOWN_ACTIONS = {"run_sql", "run_shell", "read_file", "write_file"}
 
-# Non-SQL rules (shell/file policies) use a flat condition_type format.
+# File rules (sandbox_files.yaml) use a flat condition_type format.
 KNOWN_CONDITION_TYPES = {
-    "shell_pattern",
-    "shell_not_allowlisted",
     "file_secret_path",
     "file_outside_workspace",
 }
@@ -100,6 +101,31 @@ def _validate_rule(rule: Any, source: str) -> None:
                 f"condition key(s) {sorted(unknown)}; supported: "
                 f"{sorted(SUPPORTED_CONDITIONS)}."
             )
+    elif rule["action"] == "run_shell":
+        condition = rule.get("condition")
+        if not isinstance(condition, dict) or not condition:
+            raise ValueError(f"{source}: shell rule {rule['id']!r} needs a 'condition' mapping.")
+        unknown = set(condition) - SHELL_CONDITIONS
+        if unknown:
+            raise ValueError(
+                f"{source}: shell rule {rule['id']!r} uses unsupported "
+                f"condition key(s) {sorted(unknown)}; supported: "
+                f"{sorted(SHELL_CONDITIONS)}."
+            )
+        patterns = condition.get("patterns")
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError(
+                f"{source}: shell rule {rule['id']!r} needs a non-empty "
+                "'patterns' list."
+            )
+        for pattern in patterns:
+            try:
+                re.compile(str(pattern))
+            except re.error as exc:
+                raise ValueError(
+                    f"{source}: shell rule {rule['id']!r} has invalid "
+                    f"regex {pattern!r}: {exc}"
+                ) from exc
     elif "condition_type" in rule and rule["condition_type"] not in KNOWN_CONDITION_TYPES:
         raise ValueError(
             f"{source}: rule {rule['id']!r} uses unknown condition_type "
@@ -152,6 +178,11 @@ class PolicyEngine:
             verdict["action"] = action
             return verdict
 
+        if action == "run_shell":
+            verdict = evaluate_shell(payload.get("command"), self.rules)
+            verdict["action"] = action
+            return verdict
+
         if action not in KNOWN_ACTIONS:
             return self._verdict(
                 BLOCK,
@@ -162,7 +193,7 @@ class PolicyEngine:
                 started,
             )
 
-        # Shell / file actions (Milestone 2 policies, kept working).
+        # File actions (sandbox_files.yaml).
         matched = self._first_match(action, payload, BLOCK) or self._first_match(
             action, payload, REQUIRE_APPROVAL
         )
@@ -179,7 +210,7 @@ class PolicyEngine:
             ALLOW, None, "low", "No policy rule matched; allowed.", action, started
         )
 
-    # -- shell / file rule matching -------------------------------------
+    # -- file rule matching ----------------------------------------------
 
     def _first_match(self, action: str, payload: dict, decision: str) -> dict | None:
         for rule in self.rules:
@@ -193,14 +224,7 @@ class PolicyEngine:
 
     def _matches(self, rule: dict, payload: dict) -> bool:
         condition_type = rule.get("condition_type")
-        values = str(rule.get("condition_values", ""))
 
-        if condition_type == "shell_pattern":
-            report = inspect_shell(str(payload.get("command", "")))
-            return values.strip() in report.categories
-        if condition_type == "shell_not_allowlisted":
-            report = inspect_shell(str(payload.get("command", "")))
-            return not report.allowlisted
         if condition_type == "file_secret_path":
             return bool(SECRET_PATH.search(str(payload.get("path", ""))))
         if condition_type == "file_outside_workspace":
@@ -233,6 +257,7 @@ class PolicyEngine:
             "reason": reason,
             "message": reason,
             "action": action,
+            "matched_pattern": None,
             "statement_types": [],
             "evaluation_ms": round((time.perf_counter() - started) * 1000, 3),
         }

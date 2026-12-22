@@ -1,73 +1,123 @@
-"""Deterministic shell inspection for POSIX and Windows commands."""
+"""Deterministic shell inspection for AgentGate (Milestone 2).
+
+The inspector matches a proposed shell command against the regex
+patterns in the ``run_shell`` YAML rules -- never an LLM. It is a
+denylist, not a shell parser: it cannot see through variable
+expansion (``$CMD -rf /``), encoding, or a script file's contents.
+Treat it as one layer; the real boundary is running approved
+commands in a sandbox with least privilege.
+
+Design notes
+------------
+* Fail-closed: missing, empty, or non-string commands are BLOCKed.
+* Case-insensitive matching, so ``RM -RF /`` and ``Cat .ENV`` match.
+* Rules are evaluated in severity order (critical -> high -> medium
+  -> low), then decision strictness, so a critical BLOCK always
+  beats a medium REQUIRE_APPROVAL -- e.g. ``ls && rm -rf /`` blocks
+  instead of merely asking for approval.
+* Patterns live in YAML (policies/default_shell.yaml), not in code,
+  and are validated/compiled at engine startup.
+"""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+import time
+from functools import lru_cache
+from typing import Any
 
-PATTERNS: dict[str, list[str]] = {
-    "destructive": [
-        r"\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b",
-        r"\brm\s+-rf\b", r"\bmkfs\b", r"\bdd\s+.*\bof=/dev/",
-        r":\(\)\s*\{\s*:\|:&\s*\};:", r"\bshutdown\b", r"\breboot\b",
-        r"\bformat\s+[a-z]:", r"\bdel\s+/[sq]\b",
-        r"remove-item\b.*-recurse", r"\brmdir\s+/s\b",
-        r"\bchmod\s+-R\s+777\b", r"\bchown\s+-R\b",
-        r">\s*/dev/(?:sd|nvme|hd)", r"\bwipefs\b",
-    ],
-    "secret_access": [
-        r"(?:^|[\s/\\'\"])\.env(?:\b|$)", r"~/\.ssh\b", r"\.ssh[/\\]",
-        r"id_rsa\b", r"id_ed25519\b", r"\.aws[/\\]credentials",
-        r"\.kube[/\\]config", r"/etc/shadow\b", r"\bprintenv\b",
-        r"\benv\s*$", r"get-childitem\s+env:", r"\$env:[a-z_]*key",
-        r"credentials\.json\b", r"\.pem\b", r"\.key\b",
-    ],
-    "exfiltration": [
-        r"\bcurl\b.*(?:-d|--data|-F|--form|-T|--upload-file)",
-        r"\bwget\b.*--post", r"\bnc\s+.*\s\d{2,5}\b", r"\bnetcat\b",
-        r"invoke-webrequest\b.*-method\s+post",
-        r"invoke-restmethod\b.*-method\s+post",
-        r"\bscp\b.*@", r"\brsync\b.*@",
-    ],
-    "chaining": [
-        r"&&", r"\|\|", r";", r"\|", r"`[^`]+`", r"\$\([^)]+\)",
-        r">>", r"(?<![<])>(?![>&])",
-    ],
-}
+SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_DECISION_RANK = {"BLOCK": 0, "REQUIRE_APPROVAL": 1, "ALLOW": 2}
 
-# Read-only commands allowed without approval (no chaining, no secrets).
-ALLOWLIST = {
-    "ls", "pwd", "echo", "cat", "head", "tail", "wc", "date",
-    "whoami", "dir", "type", "get-childitem", "get-location",
-    "git",  # further restricted below
-}
-GIT_READONLY = {"status", "log", "diff", "show", "branch"}
+# Condition keys supported in a run_shell rule's ``condition:`` mapping.
+SUPPORTED_CONDITIONS = {"patterns"}
 
 
-@dataclass
-class ShellReport:
-    categories: list[str] = field(default_factory=list)
-    allowlisted: bool = False
-    command: str = ""
+@lru_cache(maxsize=512)
+def _compile(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE)
 
 
-def inspect_shell(command: str) -> ShellReport:
+def _verdict(
+    decision: str,
+    rule_id: str | None,
+    severity: str,
+    reason: str,
+    matched_pattern: str | None,
+    started: float,
+) -> dict:
+    return {
+        "decision": decision,
+        "rule_id": rule_id,
+        "severity": severity,
+        "reason": reason,
+        # Aliases so every inspector's verdict has the same shape.
+        "message": reason,
+        "matched_pattern": matched_pattern,
+        "statement_types": [],
+        "evaluation_ms": round((time.perf_counter() - started) * 1000, 3),
+    }
+
+
+def evaluate_shell(command: Any, rules: list[dict]) -> dict:
+    """Evaluate ``command`` against the loaded ``run_shell`` rules.
+
+    ``rules`` are the raw rule mappings from the YAML policy files.
+    Returns the structured verdict dict described in the README.
+    """
+    started = time.perf_counter()
+
     if not isinstance(command, str) or not command.strip():
-        return ShellReport(categories=["destructive"])
-    text = command.strip()
-    lower = text.lower()
-    categories = [
-        name for name, pats in PATTERNS.items()
-        if any(re.search(p, lower) for p in pats)
-    ]
-    # Plain `>` redirect to a normal file is chaining-category by design:
-    # agents should use write_file (sandbox-checked) instead of shell.
-    first = re.split(r"\s+", lower)[0].strip("\"'")
-    first = first.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    allowlisted = first in ALLOWLIST and not categories
-    if first == "git":
-        parts = lower.split()
-        allowlisted = len(parts) > 1 and parts[1] in GIT_READONLY and not categories
-    if first == "cat" and "secret_access" in categories:
-        allowlisted = False
-    return ShellReport(categories=categories, allowlisted=allowlisted,
-                       command=first)
+        return _verdict(
+            "BLOCK",
+            "invalid-command",
+            "high",
+            "Missing or empty shell command; blocked (fail-closed).",
+            None,
+            started,
+        )
+
+    shell_rules = [rule for rule in rules if rule.get("action") == "run_shell"]
+    # Severity first (critical wins), then decision strictness;
+    # YAML order breaks remaining ties.
+    shell_rules.sort(
+        key=lambda rule: (
+            SEVERITY_RANK.get(str(rule.get("severity", "low")).lower(), 3),
+            _DECISION_RANK.get(rule.get("decision"), 2),
+        )
+    )
+
+    for rule in shell_rules:
+        patterns = (rule.get("condition") or {}).get("patterns") or []
+        for pattern in patterns:
+            try:
+                matched = _compile(str(pattern)).search(command)
+            except re.error:
+                # Engine validates patterns at startup, so this is a
+                # last-resort guard: a broken policy must not allow.
+                return _verdict(
+                    "BLOCK",
+                    "invalid-policy-pattern",
+                    "high",
+                    f"Policy rule {rule.get('id')!r} has an invalid regex; "
+                    "blocked (fail-closed).",
+                    str(pattern),
+                    started,
+                )
+            if matched:
+                return _verdict(
+                    rule["decision"],
+                    rule.get("id"),
+                    rule.get("severity", "medium"),
+                    rule.get("message", "Matched policy rule."),
+                    str(pattern),
+                    started,
+                )
+
+    return _verdict(
+        "ALLOW",
+        None,
+        "low",
+        "No policy rule matched; allowed.",
+        None,
+        started,
+    )

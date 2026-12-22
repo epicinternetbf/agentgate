@@ -180,6 +180,7 @@ def _verdict(
         "reason": reason,
         # Alias: earlier AgentGate code / dashboard used "message".
         "message": reason,
+        "matched_pattern": None,
         "statement_types": statement_types,
         "evaluation_ms": round((time.perf_counter() - started) * 1000, 3),
     }

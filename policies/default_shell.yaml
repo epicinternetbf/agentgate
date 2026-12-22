@@ -1,38 +1,72 @@
-version: 1
-name: production-shell-guard
+version: "1.0"
+name: "default-shell-guard"
 rules:
-  - id: block-destructive-shell
-    action: run_shell
-    severity: critical
-    decision: BLOCK
-    condition_type: shell_pattern
-    condition_values: destructive
-    message: Destructive shell command is blocked by policy.
-  - id: block-secret-access
-    action: run_shell
-    severity: critical
-    decision: BLOCK
-    condition_type: shell_pattern
-    condition_values: secret_access
-    message: Access to secrets or credentials is blocked by policy.
-  - id: block-exfiltration
-    action: run_shell
-    severity: high
-    decision: BLOCK
-    condition_type: shell_pattern
-    condition_values: exfiltration
-    message: Network exfiltration pattern is blocked by policy.
-  - id: block-command-chaining
-    action: run_shell
-    severity: high
-    decision: BLOCK
-    condition_type: shell_pattern
-    condition_values: chaining
-    message: Chained or piped shell commands are blocked by policy.
-  - id: approve-unknown-shell
-    action: run_shell
-    severity: medium
-    decision: REQUIRE_APPROVAL
-    condition_type: shell_not_allowlisted
-    condition_values: true
-    message: Shell command is not on the read-only allowlist.
+  - id: "block-destructive-commands"
+    action: "run_shell"
+    severity: "critical"
+    decision: "BLOCK"
+    condition:
+      patterns:
+        - '\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b'
+        - '\brm\s+-[a-z]*r[a-z]*\s+/(?:\s|$)'
+        - '\bdel\s+/[sq]\b'
+        - '\b(?:rd|rmdir)\s+/s\b'
+        - '\bremove-item\b.*-recurse\b'
+        - '\bmkfs(?:\.[a-z0-9]+)?\b'
+        - '\bformat\s+[a-z]:'
+        - '\bdd\s+.*\bif='
+        - ':\(\)\s*\{\s*:\|:&\s*\};:'
+        - '\bshutdown\b'
+        - '\breboot\b'
+        - '\bwipefs\b'
+        - '>\s*/dev/(?:sd|nvme|hd)'
+    message: "Destructive shell command is blocked by policy."
+
+  - id: "block-secret-access"
+    action: "run_shell"
+    severity: "critical"
+    decision: "BLOCK"
+    condition:
+      patterns:
+        - '(^|[\s/\\])\.env(?!\.example\b)(\.[\w.-]+)?\b'
+        - '\.ssh\b'
+        - '\bid_rsa\b'
+        - '\bid_ed25519\b'
+        - '\bcredentials\.json\b'
+        - '\.aws[/\\]credentials\b'
+        - '\.git[/\\]config\b'
+        - '\.kube[/\\]config\b'
+        - '\b\w*(token|secret)\w*\b'
+        - '\.pem\b'
+        - '\.key\b'
+        - '\bprintenv\b'
+        - 'get-childitem\s+env:'
+        - '\$env:\w*(key|token|secret)\w*'
+    message: "Access to secrets or credentials is blocked by policy."
+
+  - id: "block-network-exfiltration"
+    action: "run_shell"
+    severity: "high"
+    decision: "BLOCK"
+    condition:
+      patterns:
+        - '\bcurl\b.*(?:\s-d\b|\s--data(?:-binary|-raw|-urlencode)?\b|\s-F\b|\s--form\b|\s-T\b|\s--upload-file\b)'
+        - '\bwget\b.*--post-(?:data|file)\b'
+        - '\binvoke-(?:webrequest|restmethod)\b.*(?:-method\s+(?:post|put|patch)\b|-infile\b|-body\b)'
+        - '\b(?:nc|netcat|ncat)\s+\S+\s+\d{2,5}\b'
+        - '\|\s*(?:nc|netcat|ncat)\b'
+    message: "Network exfiltration pattern is blocked by policy."
+
+  - id: "approve-chained-or-elevated"
+    action: "run_shell"
+    severity: "medium"
+    decision: "REQUIRE_APPROVAL"
+    condition:
+      patterns:
+        - '&&'
+        - '\|\|'
+        - ';'
+        - '\|'
+        - '\bsudo\b'
+        - '\brunas\b'
+    message: "Chained or elevated shell command requires human sign-off."

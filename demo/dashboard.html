@@ -22,11 +22,11 @@ async function refresh(){
         <button onclick="decide('${a.id}','approve')">Approve</button>
         <button onclick="decide('${a.id}','reject')">Reject</button></p>`).join('')
     : '<p>Nothing pending.</p>';
-  const audit = await (await fetch('/audit')).json();
+  const audit = await (await fetch('/logs?limit=50')).json();
   document.getElementById('audit').innerHTML =
-    '<table><tr><th>Action</th><th>Decision</th><th>Rule</th><th>Payload</th></tr>' +
-    audit.map(r=>`<tr><td>${r.action}</td><td class="${r.decision}">${r.decision}</td>
-      <td>${r.rule_id||'-'}</td><td><code>${r.payload}</code></td></tr>`).join('') + '</table>';
+    '<table><tr><th>Time</th><th>Agent</th><th>Action</th><th>Decision</th><th>Rule</th><th>Payload</th></tr>' +
+    audit.map(r=>`<tr><td>${r.timestamp}</td><td>${r.agent_id||'-'}</td><td>${r.action}</td><td class="${r.decision}">${r.decision}</td>
+      <td>${r.rule_id||'-'}</td><td><code>${r.payload_json}</code></td></tr>`).join('') + '</table>';
 }
 async function decide(id, verb){
   await fetch(`/approvals/${id}/${verb}`, {method:'POST'}); refresh();
