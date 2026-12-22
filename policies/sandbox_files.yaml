@@ -1,0 +1,24 @@
+version: 1
+name: sandbox-files
+rules:
+  - id: block-secret-files
+    action: read_file
+    severity: critical
+    decision: BLOCK
+    condition_type: file_secret_path
+    condition_values: true
+    message: Reading secret or credential files is blocked.
+  - id: block-write-outside-workspace
+    action: write_file
+    severity: high
+    decision: BLOCK
+    condition_type: file_outside_workspace
+    condition_values: true
+    message: File writes must stay inside ./workspace.
+  - id: block-secret-file-write
+    action: write_file
+    severity: critical
+    decision: BLOCK
+    condition_type: file_secret_path
+    condition_values: true
+    message: Writing secret or credential files is blocked.

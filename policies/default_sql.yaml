@@ -1,0 +1,27 @@
+version: "1.0"
+name: "production-sql-guard"
+rules:
+  - id: "block-destructive-ddl"
+    action: "run_sql"
+    severity: "critical"
+    decision: "BLOCK"
+    condition:
+      disallow_statements: ["DROP", "TRUNCATE", "ALTER"]
+    message: "Schema-altering SQL is blocked by policy."
+
+  - id: "block-unbounded-delete"
+    action: "run_sql"
+    severity: "high"
+    decision: "BLOCK"
+    condition:
+      statement: "DELETE"
+      require_where_clause: true
+    message: "DELETE without a WHERE clause is forbidden."
+
+  - id: "approve-updates"
+    action: "run_sql"
+    severity: "medium"
+    decision: "REQUIRE_APPROVAL"
+    condition:
+      statement: "UPDATE"
+    message: "All UPDATE queries require human sign-off."

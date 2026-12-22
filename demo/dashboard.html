@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentGate Dashboard</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:2rem;background:#0f1115;color:#e8eaf0}
+ h1{font-size:1.4rem} .card{background:#1a1e27;border-radius:12px;padding:1rem;margin:1rem 0}
+ .ALLOW{color:#4ade80}.BLOCK{color:#f87171}.REQUIRE_APPROVAL{color:#fbbf24}
+ table{width:100%;border-collapse:collapse;font-size:.9rem}
+ td,th{padding:.4rem;border-bottom:1px solid #2a2f3a;text-align:left}
+ button{background:#2a2f3a;color:#fff;border:0;border-radius:8px;padding:.4rem .8rem;cursor:pointer}
+ code{color:#93c5fd}
+</style></head><body>
+<h1>🛡️ AgentGate</h1>
+<div class="card"><h2>Pending approvals</h2><div id="approvals">Loading…</div></div>
+<div class="card"><h2>Recent audit log</h2><div id="audit">Loading…</div></div>
+<script>
+async function refresh(){
+  const approvals = await (await fetch('/approvals')).json();
+  document.getElementById('approvals').innerHTML = approvals.length
+    ? approvals.map(a=>`<p><code>${a.action}</code> ${JSON.stringify(a.payload)}
+        <button onclick="decide('${a.id}','approve')">Approve</button>
+        <button onclick="decide('${a.id}','reject')">Reject</button></p>`).join('')
+    : '<p>Nothing pending.</p>';
+  const audit = await (await fetch('/audit')).json();
+  document.getElementById('audit').innerHTML =
+    '<table><tr><th>Action</th><th>Decision</th><th>Rule</th><th>Payload</th></tr>' +
+    audit.map(r=>`<tr><td>${r.action}</td><td class="${r.decision}">${r.decision}</td>
+      <td>${r.rule_id||'-'}</td><td><code>${r.payload}</code></td></tr>`).join('') + '</table>';
+}
+async function decide(id, verb){
+  await fetch(`/approvals/${id}/${verb}`, {method:'POST'}); refresh();
+}
+refresh(); setInterval(refresh, 3000);
+</script></body></html>

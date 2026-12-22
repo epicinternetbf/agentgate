@@ -1,0 +1,26 @@
+# Security
+
+AgentGate is a policy-evaluation service. It returns verdicts
+(`ALLOW` / `BLOCK` / `REQUIRE_APPROVAL`); it does not execute SQL or
+shell commands itself. Your tool layer must enforce the verdict and
+run approved actions inside a sandbox.
+
+## Safe deployment
+
+- There is **no authentication** yet. Bind to `127.0.0.1` (the default
+  in the README) or put real authentication and TLS in front of it.
+  Do not expose the dashboard, `/audit`, or `/approvals` endpoints to
+  an untrusted network: audit entries contain the payloads agents
+  proposed, which may include sensitive data.
+- Keep secrets out of the repo: `.env` files, keys, credentials, and
+  local audit databases are covered by `.gitignore`. If a secret is
+  ever committed, rotate it — deleting the file does not unpublish it.
+- Review policy files like code. A permissive rule is a security
+  decision, not a configuration detail.
+
+## Reporting a vulnerability
+
+Please open a GitHub issue describing the problem, or use GitHub's
+private vulnerability reporting if enabled on this repository.
+Do not include real credentials, tokens, or personal data in reports;
+a minimal synthetic payload that reproduces the issue is ideal.

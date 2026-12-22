@@ -1,0 +1,38 @@
+version: 1
+name: production-shell-guard
+rules:
+  - id: block-destructive-shell
+    action: run_shell
+    severity: critical
+    decision: BLOCK
+    condition_type: shell_pattern
+    condition_values: destructive
+    message: Destructive shell command is blocked by policy.
+  - id: block-secret-access
+    action: run_shell
+    severity: critical
+    decision: BLOCK
+    condition_type: shell_pattern
+    condition_values: secret_access
+    message: Access to secrets or credentials is blocked by policy.
+  - id: block-exfiltration
+    action: run_shell
+    severity: high
+    decision: BLOCK
+    condition_type: shell_pattern
+    condition_values: exfiltration
+    message: Network exfiltration pattern is blocked by policy.
+  - id: block-command-chaining
+    action: run_shell
+    severity: high
+    decision: BLOCK
+    condition_type: shell_pattern
+    condition_values: chaining
+    message: Chained or piped shell commands are blocked by policy.
+  - id: approve-unknown-shell
+    action: run_shell
+    severity: medium
+    decision: REQUIRE_APPROVAL
+    condition_type: shell_not_allowlisted
+    condition_values: true
+    message: Shell command is not on the read-only allowlist.
