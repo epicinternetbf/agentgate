@@ -471,3 +471,57 @@ class TestApprovalHardening(unittest.TestCase):
                                   token="reviewer-secret")[0], 200)
         finally:
             proc.terminate()
+
+
+class TestApprovalApiTestClient(unittest.TestCase):
+    """Milestone 4: approval state machine via FastAPI TestClient."""
+
+    @classmethod
+    def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from src.main import app
+        cls.client = TestClient(app)
+
+    def _pending_id(self):
+        r = self.client.post("/evaluate", json={
+            "agent_id": "pytest-agent", "action": "run_sql",
+            "payload": {"sql": "UPDATE users SET role='admin' WHERE id=1"}})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["decision"], "REQUIRE_APPROVAL")
+        return r.json()["approval_id"]
+
+    def test_create_list_resolve_approved(self):
+        aid = self._pending_id()
+        listed = self.client.get("/approvals?status=PENDING").json()
+        self.assertIn(aid, [i["id"] for i in listed])
+        r = self.client.post(f"/approvals/{aid}/resolve",
+                             json={"decision": "APPROVED",
+                                   "reviewer_note": "pytest"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "APPROVED")
+        self.assertEqual(
+            self.client.get(f"/approvals/{aid}").json()["status"], "APPROVED")
+
+    def test_resolve_rejected(self):
+        aid = self._pending_id()
+        r = self.client.post(f"/approvals/{aid}/resolve",
+                             json={"decision": "REJECTED"})
+        self.assertEqual(r.json()["status"], "REJECTED")
+
+    def test_missing_404_and_double_resolve_409(self):
+        self.assertEqual(self.client.get("/approvals/999999").status_code, 404)
+        self.assertEqual(self.client.post(
+            "/approvals/999999/resolve",
+            json={"decision": "APPROVED"}).status_code, 404)
+        aid = self._pending_id()
+        self.client.post(f"/approvals/{aid}/resolve",
+                         json={"decision": "APPROVED"})
+        self.assertEqual(self.client.post(
+            f"/approvals/{aid}/resolve",
+            json={"decision": "REJECTED"}).status_code, 409)
+
+    def test_dashboard_200_html(self):
+        r = self.client.get("/dashboard")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/html", r.headers["content-type"])
+        self.assertIn("AgentGate", r.text)
