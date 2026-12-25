@@ -7,11 +7,13 @@ run approved actions inside a sandbox.
 
 ## Safe deployment
 
-- There is **no authentication** yet. Bind to `127.0.0.1` (the default
-  in the README) or put real authentication and TLS in front of it.
-  Do not expose the dashboard, `/audit`, or `/approvals` endpoints to
-  an untrusted network: audit entries contain the payloads agents
-  proposed, which may include sensitive data.
+- Authentication is an **optional shared bearer token**, off by
+  default. Set `AGENTGATE_API_TOKEN` to require
+  `Authorization: Bearer <token>` on every endpoint except `/health`
+  and the static dashboard page. Still bind to `127.0.0.1` (the README
+  default) or put TLS in front: the token does not encrypt traffic,
+  and audit entries contain the payloads agents proposed, which may
+  include sensitive data.
 - Keep secrets out of the repo: `.env` files, keys, credentials, and
   local audit databases are covered by `.gitignore`. If a secret is
   ever committed, rotate it — deleting the file does not unpublish it.

@@ -22,3 +22,10 @@ rules:
     condition_type: file_secret_path
     condition_values: true
     message: Writing secret or credential files is blocked.
+  - id: block-read-outside-workspace
+    action: read_file
+    severity: high
+    decision: BLOCK
+    condition_type: file_outside_workspace
+    condition_values: true
+    message: File reads must stay inside ./workspace.

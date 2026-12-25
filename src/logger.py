@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -58,12 +59,17 @@ class AuditLogger:
         )
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        # timeout=busy-wait under concurrent writers; WAL lets readers
+        # proceed during a write. Callers must close (closing()).
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def log_decision(
@@ -73,7 +79,7 @@ class AuditLogger:
         payload_json = json.dumps(payload, default=str)
         if len(payload_json) > _MAX_PAYLOAD_CHARS:
             payload_json = payload_json[:_MAX_PAYLOAD_CHARS] + "...[truncated]"
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 "INSERT INTO audit_logs (timestamp, agent_id, action,"
                 " payload_json, decision, rule_id, severity, reason,"
@@ -104,13 +110,13 @@ class AuditLogger:
             params.append(decision.upper())
         query += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def get_stats(self) -> dict:
         """Summary counts and block rate across all recorded decisions."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT decision, COUNT(*) AS n FROM audit_logs GROUP BY decision"
             ).fetchall()

@@ -25,8 +25,9 @@ closed** (`BLOCK`).
 
 > **Enforcement note:** `POST /evaluate` returns a verdict; it never executes
 > SQL or shell commands. Your tool layer must honour the verdict — execute
-> only on `ALLOW` (or after approval), inside a sandbox. There is no auth in
-> Milestone 1, so bind to `127.0.0.1` or put real authentication in front.
+> only on `ALLOW` (or after approval), inside a sandbox. Auth is optional
+> and off by default: bind to `127.0.0.1`, or set `AGENTGATE_API_TOKEN`
+> (below) before exposing it anywhere else.
 
 ## Quickstart (Windows / PowerShell)
 
@@ -95,7 +96,9 @@ policy crashes loudly instead of silently allowing traffic. Milestone 1
 ships `policies/default_sql.yaml`:
 
 - `block-destructive-ddl` — `BLOCK` `DROP` / `TRUNCATE` / `ALTER` (critical)
-- `block-unbounded-delete` — `BLOCK` `DELETE` without `WHERE` (high)
+- `block-unbounded-delete` — `BLOCK` `DELETE` without a bounding `WHERE`
+  (high; a tautology like `WHERE 1=1`, `WHERE TRUE`, or `WHERE id = id`
+  does not count as a bound)
 - `approve-updates` — `REQUIRE_APPROVAL` for every `UPDATE` (medium)
 
 Supported SQL condition keys: `disallow_statements`, `statement`,
@@ -127,21 +130,45 @@ python -m unittest discover -s tests
 python demo\attack_suite.py   # red-team cases, prints a Markdown table
 ```
 
+## Optional API token
+
+Zero-config localhost mode needs no token. To require one on every
+endpoint except `/health` and the static dashboard page:
+
+```powershell
+$env:AGENTGATE_API_TOKEN = "choose-a-long-random-token"
+uvicorn src.main:app --host 127.0.0.1 --port 8787
+# then send:  Authorization: Bearer choose-a-long-random-token
+```
+
+The dashboard prompts for the token on its first API call and keeps it
+in `sessionStorage` only. Comparison is constant-time. This is a shared
+secret, not per-user auth — combine it with TLS before any non-localhost
+exposure.
+
 ## Known limitations
 
-- Bounded writes are allowed: `INSERT ...` and `DELETE ... WHERE id = 1`
-  match no rule yet. Add an `approve-writes` rule if you want sign-off.
-- `DELETE ... WHERE 1=1` counts as having a `WHERE`. Tautology detection is
-  a planned rule, not a Milestone 1 promise.
-- `CREATE` / `MERGE` are recognised statement types with no default rule;
-  unrecognised types (`GRANT`, `PRAGMA`, `ATTACH`, ...) are blocked.
+- Writes require sign-off by default: `INSERT` / `CREATE` / `MERGE` /
+  `SELECT ... INTO` (`approve-writes`), every `DELETE` (`approve-deletes`),
+  and every `UPDATE`. Remove those YAML rules if your agent needs
+  unattended writes.
+- Tautology detection covers the common spellings (constant comparisons,
+  `TRUE`, self-equality, `OR` with a trivially-true branch), not full
+  predicate analysis — a creative always-true `WHERE` can still slip past.
+- Unrecognised statement types (`GRANT`, `PRAGMA`, `ATTACH`, `COPY`, ...)
+  are blocked. SQL/shell payloads over 20k characters are blocked.
 - Shell inspection is a regex denylist, not a shell parser: unknown
-  commands ALLOW unless a rule matches, plain `curl <url>` GETs pass, and
-  variable expansion / encoded payloads can evade patterns. An allowlist
+  commands ALLOW unless a rule matches and plain `curl <url>` GETs pass.
+  Common obfuscation (quote/escape splitting, `$IFS`, split flags) is
+  normalized before matching, and pipe-to-shell / encoded PowerShell /
+  inline interpreter code are gated, but a determined attacker with an
+  unknown binary or a script file can still evade patterns. An allowlist
   mode and sandbox execution are the real boundary.
 - Approvals are in-memory and the audit log is local SQLite (payloads are
-  stored, capped at 10k chars — treat `data/` as sensitive). No auth yet —
-  localhost only.
+  stored, capped at 10k chars — treat `data/` as sensitive).
+- Auth is a single optional bearer token (`AGENTGATE_API_TOKEN`), off by
+  default for zero-config localhost use. It is not per-user auth and does
+  not encrypt traffic — put TLS (reverse proxy) in front beyond localhost.
 
 ## License
 

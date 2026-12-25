@@ -20,18 +20,24 @@ Endpoints
 IMPORTANT: /evaluate only returns a verdict -- it never executes SQL
 or shell commands. Your tool layer must enforce the verdict: execute
 only on ALLOW, or on REQUIRE_APPROVAL after a human approves, and
-always inside a sandbox. Bind to localhost (or put real auth in
-front) before exposing this anywhere; there is no auth yet, and
-/logs contains the payloads agents proposed.
+always inside a sandbox. Auth is optional and off by default for
+zero-config localhost use: set $AGENTGATE_API_TOKEN to require
+`Authorization: Bearer <token>` on every endpoint except /health
+and the static dashboard page (which holds no data; its API calls
+still need the token). /logs contains the payloads agents proposed,
+so enable the token -- and TLS via a reverse proxy -- before
+exposing this beyond localhost.
 """
 from __future__ import annotations
 
+import os
+import secrets
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .approval import ApprovalQueue
@@ -46,10 +52,47 @@ audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
 
 app = FastAPI(title="AgentGate", version="0.2.0")
 
+# Paths reachable without a token: liveness, and the static dashboard
+# shell (no data in it; every API call it makes is still checked).
+PUBLIC_PATHS = frozenset({"/health", "/"})
+
+
+def is_authorized(authorization: str | None, token: str | None) -> bool:
+    """True when no token is configured, or the Bearer token matches.
+
+    Comparison is constant-time; the scheme match is case-insensitive
+    per RFC 7235, the token itself is case-sensitive.
+    """
+    if not token:
+        return True
+    if not authorization:
+        return False
+    scheme, _, presented = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not presented:
+        return False
+    return secrets.compare_digest(presented, token)
+
+
+@app.middleware("http")
+async def require_token(request: Request, call_next):
+    # Read per-request so the token can be rotated / tests can toggle it.
+    token = os.environ.get("AGENTGATE_API_TOKEN")
+    if request.url.path not in PUBLIC_PATHS and not is_authorized(
+        request.headers.get("authorization"), token
+    ):
+        return JSONResponse(
+            {"detail": "unauthorized"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return await call_next(request)
+
 
 class EvaluateRequest(BaseModel):
-    agent_id: str = "unknown-agent"
-    action: str
+    model_config = {"extra": "forbid"}
+
+    agent_id: str = Field(default="unknown-agent", max_length=128)
+    action: str = Field(max_length=64)
     payload: dict[str, Any] = Field(default_factory=dict)
 
 

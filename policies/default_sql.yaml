@@ -25,3 +25,29 @@ rules:
     condition:
       statement: "UPDATE"
     message: "All UPDATE queries require human sign-off."
+
+  - id: "block-dangerous-functions"
+    action: "run_sql"
+    severity: "critical"
+    decision: "BLOCK"
+    condition:
+      disallow_functions: ["load_file", "pg_sleep", "xp_cmdshell", "dblink",
+        "lo_export", "lo_import", "pg_read_file", "pg_ls_dir", "utl_file",
+        "sleep", "benchmark", "waitfor"]
+    message: "Dangerous SQL function (file access / sleep / command execution) is blocked by policy."
+
+  - id: "approve-writes"
+    action: "run_sql"
+    severity: "medium"
+    decision: "REQUIRE_APPROVAL"
+    condition:
+      disallow_statements: ["INSERT", "CREATE", "MERGE"]
+    message: "INSERT / CREATE / MERGE (including SELECT ... INTO) requires human sign-off."
+
+  - id: "approve-deletes"
+    action: "run_sql"
+    severity: "medium"
+    decision: "REQUIRE_APPROVAL"
+    condition:
+      statement: "DELETE"
+    message: "DELETE requires human sign-off (unbounded DELETE is blocked outright)."

@@ -40,8 +40,8 @@ KNOWN_CONDITION_TYPES = {
 }
 
 SECRET_PATH = re.compile(
-    r"(^|[/\\])(\.env(\..*)?|\.ssh|\.aws|\.kube|id_rsa|id_ed25519|"
-    r"credentials\.json|.*\.(pem|key))($|[/\\])",
+    r"(^|[/\\])(\.env(?!\.example(?:$|[/\\]))(\.[^/\\]*)?|\.ssh|\.aws|\.kube|"
+    r"id_rsa|id_ed25519|credentials\.json|[^/\\]*\.(pem|key))($|[/\\])",
     re.I,
 )
 
@@ -170,7 +170,19 @@ class PolicyEngine:
         statement_types, evaluation_ms (plus action/message aliases).
         """
         started = time.perf_counter()
+        if payload is not None and not isinstance(payload, dict):
+            return self._verdict(
+                BLOCK, "invalid-payload", "high",
+                "Payload must be a JSON object; blocked (fail-closed).",
+                action if isinstance(action, str) else "unknown", started,
+            )
         payload = payload or {}
+        if not isinstance(action, str):
+            return self._verdict(
+                BLOCK, "invalid-action", "high",
+                "Action must be a string; blocked (fail-closed).",
+                "unknown", started,
+            )
 
         if action == "run_sql":
             sql = payload.get("sql", payload.get("query", ""))
@@ -226,10 +238,13 @@ class PolicyEngine:
         condition_type = rule.get("condition_type")
 
         if condition_type == "file_secret_path":
-            return bool(SECRET_PATH.search(str(payload.get("path", ""))))
+            raw = payload.get("path")
+            if not isinstance(raw, str) or not raw.strip():
+                return True  # missing path: fail closed, never ALLOW
+            return bool(SECRET_PATH.search(raw))
         if condition_type == "file_outside_workspace":
-            raw = str(payload.get("path", ""))
-            if not raw:
+            raw = payload.get("path")
+            if not isinstance(raw, str) or not raw.strip():
                 return True
             target = Path(raw)
             if not target.is_absolute():

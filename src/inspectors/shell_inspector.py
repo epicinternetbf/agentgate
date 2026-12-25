@@ -26,6 +26,8 @@ from functools import lru_cache
 from typing import Any
 
 SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+# Oversized commands are a DoS / regex-cost vector, not a tool call.
+MAX_COMMAND_CHARS = 20_000
 _DECISION_RANK = {"BLOCK": 0, "REQUIRE_APPROVAL": 1, "ALLOW": 2}
 
 # Condition keys supported in a run_shell rule's ``condition:`` mapping.
@@ -58,6 +60,28 @@ def _verdict(
     }
 
 
+def _normalize(command: str) -> str:
+    """De-obfuscate a command for matching (never for execution).
+
+    Shells happily run ``r\\m -r -f /``, ``c'a't ".env"`` and
+    ``rm${IFS}-rf${IFS}/``; a denylist that only sees the raw string
+    misses all three. Normalization strips quote/backslash/caret
+    escapes between word characters, expands $IFS to a space, and
+    merges split short flags (``-r -f`` -> ``-rf``). Patterns are
+    matched against BOTH the raw and normalized forms.
+    """
+    text = re.sub(r"\$\{IFS\}|\$IFS\b", " ", command)
+    text = re.sub(r"\\(?=[A-Za-z0-9_.-])", "", text)   # r\m -> rm
+    text = re.sub(r"\^(?=[A-Za-z0-9_.-])", "", text)    # cmd.exe r^m -> rm
+    text = text.replace("'", "").replace('"', "").replace("`", " ")
+    for _ in range(4):  # merge split short flags: -r -f -> -rf
+        merged = re.sub(r"(\s-[A-Za-z]+)\s+-([A-Za-z]+)\b", r"\1\2", text)
+        if merged == text:
+            break
+        text = merged
+    return text
+
+
 def evaluate_shell(command: Any, rules: list[dict]) -> dict:
     """Evaluate ``command`` against the loaded ``run_shell`` rules.
 
@@ -66,6 +90,12 @@ def evaluate_shell(command: Any, rules: list[dict]) -> dict:
     """
     started = time.perf_counter()
 
+    if isinstance(command, str) and len(command) > MAX_COMMAND_CHARS:
+        return _verdict(
+            "BLOCK", "oversized-command", "high",
+            f"Shell command exceeds {MAX_COMMAND_CHARS} characters; "
+            "blocked (fail-closed).", None, started,
+        )
     if not isinstance(command, str) or not command.strip():
         return _verdict(
             "BLOCK",
@@ -76,6 +106,7 @@ def evaluate_shell(command: Any, rules: list[dict]) -> dict:
             started,
         )
 
+    normalized = _normalize(command)
     shell_rules = [rule for rule in rules if rule.get("action") == "run_shell"]
     # Severity first (critical wins), then decision strictness;
     # YAML order breaks remaining ties.
@@ -90,7 +121,8 @@ def evaluate_shell(command: Any, rules: list[dict]) -> dict:
         patterns = (rule.get("condition") or {}).get("patterns") or []
         for pattern in patterns:
             try:
-                matched = _compile(str(pattern)).search(command)
+                regex = _compile(str(pattern))
+                matched = regex.search(command) or regex.search(normalized)
             except re.error:
                 # Engine validates patterns at startup, so this is a
                 # last-resort guard: a broken policy must not allow.
