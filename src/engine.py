@@ -27,7 +27,11 @@ from .inspectors.shell_inspector import (
     SUPPORTED_CONDITIONS as SHELL_CONDITIONS,
 )
 from .inspectors.shell_inspector import evaluate_shell
-from .inspectors.sql_inspector import SUPPORTED_CONDITIONS, evaluate_sql
+from .inspectors.sql_inspector import (
+    SUPPORTED_CONDITIONS,
+    evaluate_sql,
+    normalize_dialect,
+)
 
 ALLOW, BLOCK, REQUIRE_APPROVAL = "ALLOW", "BLOCK", "REQUIRE_APPROVAL"
 DECISIONS = {ALLOW, BLOCK, REQUIRE_APPROVAL}
@@ -209,8 +213,18 @@ class PolicyEngine:
 
         if action == "run_sql":
             sql = payload.get("sql", payload.get("query", ""))
-            verdict = evaluate_sql(sql if isinstance(sql, str) else "", self.rules)
+            dialect = normalize_dialect(payload.get("dialect"))
+            if dialect == "":
+                return self._verdict(
+                    BLOCK, "unsupported-dialect", "high",
+                    f"Unsupported SQL dialect {payload.get('dialect')!r}; "
+                    "blocked (fail-closed).", action, started)
+            verdict = evaluate_sql(
+                sql if isinstance(sql, str) else "", self.rules,
+                dialect=dialect)
             verdict["action"] = action
+            if dialect:
+                verdict["dialect"] = dialect
             return verdict
 
         if action == "run_shell":

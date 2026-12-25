@@ -224,6 +224,93 @@ Approvals expire after 15 minutes by default
 payload, and can only be resolved with the reviewer token when one is
 configured — an agent cannot approve its own risky call.
 
+## Tutorial: execution gateway — AgentGate between agent/human and DB
+
+`/evaluate` returns a verdict; a caller holding its own database
+credentials could ignore a `BLOCK`. The execution gateway closes that
+hole: **the agent (or human) never gets credentials and never executes
+SQL itself.** AgentGate is the only component connected to the database.
+
+```
+[ Agent / human ] --SQL--> [ AgentGate ] --ALLOW / approved--> [ MySQL / Postgres / SQLite ]
+                                |
+                                +--BLOCK--> reason back, nothing runs
+                                +--REQUIRE_APPROVAL--> human decides in dashboard
+```
+
+Out of the box it serves a seeded demo SQLite database (`users`,
+`orders`), so this works with zero configuration:
+
+```bat
+.\.venv\Scripts\python.exe demo\gateway_sim.py
+```
+
+Or call it directly — safe reads execute and return rows, writes wait
+for approval (`wait_seconds` blocks until a human decides, then runs):
+
+```python
+import requests
+
+result = requests.post("http://127.0.0.1:8000/tools/run_sql", json={
+    "agent_id": "my-agent",
+    "sql": "SELECT id, name FROM users WHERE role = ?",
+    "params": ["admin"],
+}).json()
+# {"decision": "ALLOW", "executed": True, "rows": [...], ...}
+
+result = requests.post("http://127.0.0.1:8000/tools/run_sql", json={
+    "agent_id": "my-agent",
+    "sql": "UPDATE orders SET status = 'shipped' WHERE id = 2",
+    "wait_seconds": 120,   # pause for dashboard approval, then execute
+}).json()
+```
+
+`GET /tools/schema` lists tables/columns so agents can write informed
+SQL. An approved write executes **exactly once, exactly as stored**
+(`POST /approvals/{id}/execute` if you didn't wait); replaying an
+approval returns 409. The dashboard also has a SQL console for humans,
+so nobody needs production credentials in MySQL Workbench either.
+
+To guard a real database, give the credentials to AgentGate only
+(never to the agent), use a least-privilege DB user with no
+`DROP`/`GRANT`, and let the database accept connections only from the
+AgentGate host:
+
+```bat
+set AGENTGATE_DATABASE_URL=mysql://agentgate:secret@db-host:3306/app
+.\.venv\Scripts\python.exe -m pip install pymysql
+.\.venv\Scripts\python.exe -m uvicorn src.main:app --host 127.0.0.1 --port 8000
+```
+
+PostgreSQL works the same way with `postgresql://...` and the optional
+`psycopg[binary]` driver; SQLite needs nothing. SQL is parsed in the
+configured dialect, one statement per call, with row caps and query
+timeouts. `AGENTGATE_GATEWAY_READONLY=1` refuses writes entirely.
+
+### MCP: plug Claude / Cursor / VS Code into the gateway
+
+`src/mcp_server.py` exposes the gateway as MCP tools (`run_sql`,
+`get_schema`) over stdio, using only the standard library. With the
+AgentGate server running, point your MCP client at it:
+
+```json
+{
+  "mcpServers": {
+    "agentgate": {
+      "command": "python",
+      "args": ["-m", "src.mcp_server"],
+      "cwd": "/path/to/agentgate",
+      "env": {"AGENTGATE_URL": "http://127.0.0.1:8000"}
+    }
+  }
+}
+```
+
+The agent sees two tools and no connection string. A write pauses the
+tool call while a human approves it in the dashboard, then returns the
+result; a `DROP TABLE` comes back as a policy refusal.
+
+
 ## Tutorial: writing your own policy
 
 Policies are YAML files in `policies/`, loaded at startup. A malformed
@@ -273,6 +360,10 @@ zero configuration on localhost.
 | `AGENTGATE_REDACT_PAYLOADS` | unset | `1` stores only a SHA-256 of audit payloads |
 | `AGENTGATE_ALLOWED_HOSTS` | localhost | Host-header allowlist (DNS-rebinding guard) |
 | `AGENTGATE_AUDIT_DB` | `data/audit_logs.db` | SQLite database path |
+| `AGENTGATE_DATABASE_URL` | seeded demo SQLite | Gateway database: `sqlite:///...`, `mysql://user:pass@host/db`, or `postgresql://...` — credentials live here only, never with the agent |
+| `AGENTGATE_MAX_ROWS` | `500` | Gateway row cap per query |
+| `AGENTGATE_QUERY_TIMEOUT_SECONDS` | `10` | Gateway per-query timeout |
+| `AGENTGATE_GATEWAY_READONLY` | unset | `1` refuses gateway writes even if approved |
 
 ## API reference
 
@@ -286,7 +377,10 @@ zero configuration on localhost.
 | `POST /approvals/{id}/resolve` | `{"decision": "APPROVED"\|"REJECTED", "reviewer_note": ...}` — 404 if missing, 409 if already resolved |
 | `GET /logs?limit=50&decision=BLOCK` | Recent audit-log entries, newest first |
 | `GET /stats` | Decision counts, block rate %, pending approvals |
-| `GET /dashboard` | Live dashboard UI (also served at `/`) |
+| `POST /tools/run_sql` | Execution gateway: `{"agent_id", "sql", "params", "max_rows", "wait_seconds"}` — executes only on ALLOW/approval, returns rows |
+| `GET /tools/schema` | Tables/columns of the gateway database |
+| `POST /approvals/{id}/execute` | Execute an APPROVED `run_sql` approval exactly once, as stored (409 on replay) |
+| `GET /dashboard` | Live dashboard UI incl. SQL console (also served at `/`) |
 
 ## Benchmarks
 
@@ -303,7 +397,7 @@ paths, casing, spacing, and comment noise.
 - False positives on safe cases: 0/650
 - Average latency: 0.07 ms, P95 latency: 0.15 ms
 
-Run the full test suite (249 tests, including 200 randomized cases):
+Run the full test suite (263 tests, including 200 randomized cases):
 
 ```bat
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
@@ -328,6 +422,11 @@ Run the full test suite (249 tests, including 200 randomized cases):
   against DNS rebinding.
 - **Audit trail** — every verdict in SQLite with parameterized queries
   only; optional retention pruning and payload redaction.
+- **Credential isolation (gateway)** — agents/humans hold no database
+  credentials; AgentGate executes only ALLOW/approved SQL, one
+  statement per call, with row caps, timeouts, and single-use
+  approvals. Credentials are read from the environment and never
+  returned by any endpoint.
 
 ## Known problems and limitations
 
@@ -350,10 +449,16 @@ AgentGate is a policy layer, not a sandbox. Know its edges:
   enable redaction/retention.
 - **Docker image** is provided but lightly tested; please report build
   problems as issues.
+- **Gateway enforcement needs the direct path closed**: if an agent
+  still has shell access plus credentials in its environment, or can
+  reach the database port itself, it can bypass the gateway. Remove
+  credentials from the agent and firewall the DB to AgentGate only.
+  MySQL/PostgreSQL gateway drivers (`pymysql`, `psycopg`) are optional
+  installs; the gateway executes one statement per call.
 
 ## Roadmap
 
-- MCP server adapter so MCP clients get policy checks natively
+- Gateway support for more databases (SQL Server, MongoDB)
 - Sandboxed execution helpers (run approved commands in a jail)
 - Per-user reviewer identities
 - Rollback-command generation for approved writes

@@ -2,7 +2,7 @@
 
 Run from the repository root:
 
-    uvicorn src.main:app --host 127.0.0.1 --port 8787
+    uvicorn src.main:app --host 127.0.0.1 --port 8000
 
 Endpoints
 ---------
@@ -15,13 +15,24 @@ Endpoints
     GET  /approvals?status=PENDING      human approval queue
     GET  /approvals/{id}                poll one approval's status
     POST /approvals/{id}/resolve        APPROVED / REJECTED + note
+    POST /tools/run_sql                 execution gateway (Milestone 6):
+                                        evaluate, then execute on the
+                                        configured DB only if ALLOW or
+                                        human-approved; returns rows
+    GET  /tools/schema                  tables/columns of the gateway DB
+    POST /approvals/{id}/execute        execute an APPROVED run_sql
+                                        approval exactly once, as stored
     GET  /audit                         alias of /logs (dashboard)
     GET  /dashboard                     live dashboard UI (also at /)
 
 IMPORTANT: /evaluate only returns a verdict -- it never executes SQL
-or shell commands. Your tool layer must enforce the verdict: execute
-only on ALLOW, or on REQUIRE_APPROVAL after a human approves, and
-always inside a sandbox. Auth is optional and off by default for
+or shell commands, so a caller holding its own credentials could
+ignore a BLOCK. The execution gateway (/tools/run_sql, also exposed
+over MCP by src/mcp_server.py) closes that hole: AgentGate is the
+only component with database credentials (AGENTGATE_DATABASE_URL,
+see src/gateway.py), the agent/human only ever sees this API, and
+SQL runs only on ALLOW or after human approval. Shell commands are
+still never executed by AgentGate. Auth is optional and off by default for
 zero-config localhost use: set $AGENTGATE_API_TOKEN to require
 `Authorization: Bearer <token>` on every endpoint except /health
 and the static dashboard page (which holds no data; its API calls
@@ -33,6 +44,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,7 +54,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .approval import AlreadyResolvedError, ApprovalStore
-from .engine import REQUIRE_APPROVAL, PolicyEngine
+from .engine import ALLOW, BLOCK, REQUIRE_APPROVAL, PolicyEngine
+from .gateway import DatabaseGateway, GatewayError
 from .logger import AuditLogger
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,8 +63,9 @@ ROOT = Path(__file__).resolve().parent.parent
 engine = PolicyEngine()
 approvals = ApprovalStore()
 audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
+gateway = DatabaseGateway()  # $AGENTGATE_DATABASE_URL, else demo SQLite
 
-app = FastAPI(title="AgentGate", version="0.3.1")
+app = FastAPI(title="AgentGate", version="0.4.0")
 if not os.environ.get("AGENTGATE_API_TOKEN"):
     print("WARNING: auth is OFF (zero-config localhost mode). Set "
           "AGENTGATE_API_TOKEN and AGENTGATE_REVIEWER_TOKEN before "
@@ -126,6 +140,7 @@ def health() -> dict:
         "status": "ok",
         "policy_count": engine.policy_count,
         "rule_count": engine.rule_count,
+        "gateway": gateway.status(),
     }
 
 
@@ -138,8 +153,10 @@ def policies() -> dict:
     }
 
 
-@app.post("/evaluate")
-def evaluate(req: EvaluateRequest) -> dict:
+def _evaluate_and_log(agent_id: str, action: str, payload: dict) -> dict:
+    """Evaluate + approval queue + audit, shared by /evaluate and
+    the execution gateway so both paths enforce identically."""
+    req = EvaluateRequest(agent_id=agent_id, action=action, payload=payload)
     verdict = engine.evaluate(req.action, req.payload)
     approval_id = None
     if verdict["decision"] == REQUIRE_APPROVAL:
@@ -174,6 +191,135 @@ def evaluate(req: EvaluateRequest) -> dict:
         result["approval_status"] = "PENDING"
         result["status"] = "PENDING"
     return result
+
+
+@app.post("/evaluate")
+def evaluate(req: EvaluateRequest) -> dict:
+    return _evaluate_and_log(req.agent_id, req.action, req.payload)
+
+
+# --- Execution gateway (Milestone 6) ----------------------------------
+# The agent/human proposes SQL; AgentGate evaluates it and is the
+# only component that ever touches the database. BLOCK never runs,
+# REQUIRE_APPROVAL runs only after a human approves (exactly once,
+# exactly as stored), ALLOW runs immediately. Every step is audited.
+
+
+class RunSqlRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    agent_id: str = Field(default="unknown-agent", max_length=128)
+    sql: str = Field(max_length=20_000)
+    params: list[Any] | None = None
+    max_rows: int | None = Field(default=None, ge=1, le=10_000)
+    # >0: wait up to this many seconds for a human decision, then
+    # execute automatically if approved (handy for agents and MCP).
+    wait_seconds: float = Field(default=0, ge=0, le=300)
+
+
+class ExecuteApprovalRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    agent_id: str = Field(default="unknown-agent", max_length=128)
+    max_rows: int | None = Field(default=None, ge=1, le=10_000)
+
+
+def _execute(agent_id: str, sql: str, params: list | None,
+             max_rows: int | None, verdict: dict) -> dict:
+    """Execute via the gateway and audit the outcome."""
+    cap = min(gateway.max_rows, max_rows) if max_rows else gateway.max_rows
+    try:
+        result = gateway.execute(sql, params=params, max_rows=cap)
+    except GatewayError as exc:
+        audit.log_decision(agent_id, "gateway_execute",
+                           {"sql": sql, "dialect": gateway.dialect},
+                           {"decision": BLOCK, "rule_id": "gateway-error",
+                            "severity": "high", "reason": str(exc)})
+        return {"executed": False, "error": str(exc)}
+    audit.log_decision(agent_id, "gateway_execute",
+                       {"sql": sql, "dialect": gateway.dialect},
+                       {"decision": ALLOW, "rule_id": "gateway-executed",
+                        "severity": "low",
+                        "reason": f"Executed; {result['row_count']} row(s).",
+                        "evaluation_ms": result["execution_ms"]})
+    return {"executed": True, **result}
+
+
+def _execute_approval(agent_id: str, approval_id: int,
+                      max_rows: int | None) -> dict:
+    """Claim + execute an APPROVED run_sql approval, exactly once."""
+    try:
+        item = approvals.claim_execution(approval_id)
+    except AlreadyResolvedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="approval not found")
+    payload = item.get("payload") or {}
+    if item["action"] != "run_sql" or not isinstance(
+            payload.get("sql"), str):
+        raise HTTPException(
+            status_code=400,
+            detail="only run_sql approvals can be executed by the gateway")
+    # Re-check policy at execution time: a rule added since approval
+    # that now BLOCKs this SQL wins over the earlier approval.
+    verdict = engine.evaluate("run_sql", {
+        "sql": payload["sql"], "dialect": gateway.dialect})
+    if verdict["decision"] == BLOCK:
+        audit.log_decision(agent_id, "gateway_execute", payload, verdict)
+        return {"executed": False, "approval_id": approval_id,
+                "approval_status": "APPROVED", **verdict}
+    outcome = _execute(agent_id, payload["sql"], payload.get("params"),
+                       max_rows, verdict)
+    return {"approval_id": approval_id, "approval_status": "APPROVED",
+            **verdict, **outcome}
+
+
+@app.post("/tools/run_sql")
+def run_sql_tool(req: RunSqlRequest) -> dict:
+    payload = {"sql": req.sql, "params": req.params,
+               "dialect": gateway.dialect, "via": "gateway"}
+    verdict = _evaluate_and_log(req.agent_id, "run_sql", payload)
+    if verdict["decision"] == BLOCK:
+        return {"executed": False, **verdict}
+    if gateway.readonly and set(verdict.get("statement_types") or []) \
+            - {"SELECT"}:
+        return {"executed": False, **verdict, "decision": BLOCK,
+                "rule_id": "gateway-readonly",
+                "reason": "Gateway is read-only "
+                          "(AGENTGATE_GATEWAY_READONLY=1)."}
+    if verdict["decision"] == ALLOW:
+        return {**verdict, **_execute(req.agent_id, req.sql, req.params,
+                                       req.max_rows, verdict)}
+    # REQUIRE_APPROVAL: optionally wait for the human, then execute.
+    approval_id = verdict["approval_id"]
+    deadline = time.monotonic() + req.wait_seconds
+    while True:
+        item = approvals.get_approval(approval_id)
+        status = item["status"] if item else "EXPIRED"
+        if status == "APPROVED":
+            return {**verdict, **_execute_approval(
+                req.agent_id, approval_id, req.max_rows)}
+        if status in ("REJECTED", "EXPIRED") or \
+                time.monotonic() >= deadline:
+            return {"executed": False, **verdict,
+                    "approval_status": status, "status": status,
+                    "hint": "Poll GET /approvals/{id}; after approval, "
+                            "POST /approvals/{id}/execute runs it once."}
+        time.sleep(0.5)
+
+
+@app.post("/approvals/{approval_id}/execute")
+def execute_approval_endpoint(approval_id: int,
+                              req: ExecuteApprovalRequest) -> dict:
+    return _execute_approval(req.agent_id, approval_id, req.max_rows)
+
+
+@app.get("/tools/schema")
+def schema_tool() -> dict:
+    try:
+        return gateway.schema()
+    except GatewayError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/logs")

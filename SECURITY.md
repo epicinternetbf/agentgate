@@ -1,9 +1,15 @@
 # Security
 
-AgentGate is a policy-evaluation service. It returns verdicts
-(`ALLOW` / `BLOCK` / `REQUIRE_APPROVAL`); it does not execute SQL or
-shell commands itself. Your tool layer must enforce the verdict and
-run approved actions inside a sandbox.
+AgentGate is a policy firewall between agents/humans and their tools.
+`/evaluate` returns verdicts (`ALLOW` / `BLOCK` / `REQUIRE_APPROVAL`)
+and never executes anything. The execution gateway
+(`POST /tools/run_sql`, MCP via `src/mcp_server.py`) is the exception
+for SQL: AgentGate holds the database credentials
+(`AGENTGATE_DATABASE_URL`, environment only, never returned by any
+endpoint) and executes only ALLOW or human-approved statements, so
+the agent never needs — and must never be given — direct database
+access. Shell commands are still never executed by AgentGate; run
+approved shell actions inside a sandbox.
 
 ## Safe deployment
 
@@ -26,6 +32,18 @@ Please open a GitHub issue describing the problem, or use GitHub's
 private vulnerability reporting if enabled on this repository.
 Do not include real credentials, tokens, or personal data in reports;
 a minimal synthetic payload that reproduces the issue is ideal.
+
+## Gateway deployment
+
+- Give AgentGate a **least-privilege database user** (no `DROP`,
+  `GRANT`, or file privileges) and firewall the database so only the
+  AgentGate host can connect. If the agent retains credentials or a
+  network path to the DB, it can bypass the gateway.
+- Approved writes execute exactly once, exactly as stored; replay
+  returns 409. Policy is re-checked at execution time.
+- `AGENTGATE_GATEWAY_READONLY=1` refuses writes entirely. Row caps
+  (`AGENTGATE_MAX_ROWS`) and query timeouts
+  (`AGENTGATE_QUERY_TIMEOUT_SECONDS`) bound result size and runtime.
 
 ## Approval workflow hardening
 - Set `AGENTGATE_REVIEWER_TOKEN` (distinct from `AGENTGATE_API_TOKEN`):

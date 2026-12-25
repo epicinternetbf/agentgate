@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     status        TEXT NOT NULL DEFAULT 'PENDING',
     reviewer_note TEXT,
     expires_at    TEXT,
-    payload_sha256 TEXT
+    payload_sha256 TEXT,
+    executed_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pending_approvals_status
     ON pending_approvals(status);
@@ -69,7 +70,7 @@ class ApprovalStore:
             conn.executescript(_SCHEMA)
             cols = {r[1] for r in conn.execute(
                 "PRAGMA table_info(pending_approvals)")}
-            for col in ("expires_at", "payload_sha256"):
+            for col in ("expires_at", "payload_sha256", "executed_at"):
                 if col not in cols:
                     conn.execute(
                         f"ALTER TABLE pending_approvals ADD COLUMN {col} TEXT")
@@ -190,6 +191,31 @@ class ApprovalStore:
                 "SELECT * FROM pending_approvals WHERE id = ?",
                 (approval_id,),
             ).fetchone()
+            return self._row(row)
+
+    def claim_execution(self, approval_id: int) -> dict | None:
+        """Atomically claim an APPROVED approval for one execution
+        (Milestone 6 gateway). Returns the approval row, or None if
+        it does not exist. Raises AlreadyResolvedError if it is not
+        APPROVED or was already executed -- an approval can never be
+        replayed to run the same write twice."""
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._expire_stale(conn)
+            cursor = conn.execute(
+                "UPDATE pending_approvals SET executed_at = ?"
+                " WHERE id = ? AND status = 'APPROVED'"
+                " AND executed_at IS NULL",
+                (_now(), approval_id))
+            row = conn.execute(
+                "SELECT * FROM pending_approvals WHERE id = ?",
+                (approval_id,)).fetchone()
+            if row is None:
+                return None
+            if cursor.rowcount == 0:
+                state = ("already executed" if row["executed_at"]
+                         else row["status"])
+                raise AlreadyResolvedError(
+                    f"approval {approval_id} cannot execute: {state}")
             return self._row(row)
 
     def pending_count(self) -> int:

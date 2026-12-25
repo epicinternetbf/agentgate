@@ -67,6 +67,19 @@
   </section>
 
   <section class="card">
+    <h2>SQL Console (execution gateway)</h2>
+    <div class="sandbox">
+      <div class="meta" id="gw-info">AgentGate executes against the
+        configured database; you never need its credentials. Reads run
+        immediately, writes wait in the approval queue above.</div>
+      <textarea id="gw-sql" rows="2">SELECT id, name, role FROM users ORDER BY id;</textarea>
+      <div><button class="approve" id="gw-send">Run via AgentGate</button>
+      <span class="meta" id="gw-result"></span></div>
+      <div id="gw-rows"></div>
+    </div>
+  </section>
+
+  <section class="card">
     <h2>Quick Test Sandbox</h2>
     <div class="sandbox">
       <select id="sb-action">
@@ -247,6 +260,40 @@ document.getElementById("sb-send").addEventListener("click", async () => {
     `${v.approval_id ? " · approval #" + v.approval_id : ""}`;
   refresh();
 });
+document.getElementById("gw-send").addEventListener("click", async () => {
+  const sql = document.getElementById("gw-sql").value;
+  const out = document.getElementById("gw-result");
+  const rowsWrap = document.getElementById("gw-rows");
+  out.textContent = "Running…";
+  rowsWrap.replaceChildren();
+  const resp = await api("/tools/run_sql", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({agent_id: "dashboard-human", sql}),
+  });
+  const v = await resp.json();
+  out.textContent = v.executed
+    ? `Executed · ${v.row_count} row(s)${v.truncated ? " (truncated)" : ""}`
+    : `${v.decision || "ERROR"}${v.approval_id ? " · approval #" + v.approval_id + " — approve above, then it can be executed" : ""}${v.reason ? " · " + v.reason : ""}${v.error ? " · " + v.error : ""}`;
+  if (v.executed && v.columns && v.columns.length) {
+    const table = document.createElement("table");
+    const head = document.createElement("tr");
+    head.append(...v.columns.map(c => el("th", c)));
+    table.append(head, ...v.rows.map(row => {
+      const tr = document.createElement("tr");
+      tr.append(...v.columns.map(c => el("td", String(row[c] ?? ""))));
+      return tr;
+    }));
+    rowsWrap.append(table);
+  }
+  refresh();
+});
+api("/health").then(r => r.json()).then(h => {
+  if (h.gateway) document.getElementById("gw-info").textContent =
+    `Gateway: ${h.gateway.dialect} · ${h.gateway.database}` +
+    `${h.gateway.demo ? " (seeded demo DB)" : ""}` +
+    `${h.gateway.readonly ? " · read-only" : ""}. Reads run immediately; ` +
+    "writes wait in the approval queue above.";
+}).catch(() => {});
 refresh();
 setInterval(refresh, 3000);
 </script>

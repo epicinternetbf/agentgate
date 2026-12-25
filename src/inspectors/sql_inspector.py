@@ -208,7 +208,27 @@ def _has_bounding_where(node: exp.Expression) -> bool:
     return _constant_truth(where.this) is not True
 
 
-def inspect_sql(sql: str) -> SqlReport:
+# Dialects sqlglot can parse; anything else fails closed in the engine.
+SUPPORTED_DIALECTS = {
+    "mysql", "postgres", "sqlite", "duckdb", "tsql", "oracle",
+    "snowflake", "bigquery", "spark", "hive", "redshift", "clickhouse",
+}
+_DIALECT_ALIASES = {"postgresql": "postgres", "mssql": "tsql",
+                    "sqlserver": "tsql", "mariadb": "mysql"}
+
+
+def normalize_dialect(dialect: object) -> str | None:
+    """Canonical sqlglot dialect name, or None if unsupported."""
+    if dialect is None:
+        return None
+    if not isinstance(dialect, str):
+        return ""
+    name = dialect.strip().lower()
+    name = _DIALECT_ALIASES.get(name, name)
+    return name if name in SUPPORTED_DIALECTS else ""
+
+
+def inspect_sql(sql: str, dialect: str | None = None) -> SqlReport:
     """Parse ``sql`` with sqlglot and classify every statement in it.
 
     Never raises: parse failures come back as ``parse_ok=False`` so the
@@ -223,7 +243,8 @@ def inspect_sql(sql: str) -> SqlReport:
     try:
         parsed = [
             node
-            for node in sqlglot.parse(sql, error_level=sqlglot.ErrorLevel.RAISE)
+            for node in sqlglot.parse(sql, read=dialect or None,
+                                      error_level=sqlglot.ErrorLevel.RAISE)
             if node is not None
         ]
     except Exception as exc:  # sqlglot raises ParseError; be defensive.
@@ -334,14 +355,15 @@ def _verdict(
     }
 
 
-def evaluate_sql(sql: str, rules: list[dict]) -> dict:
+def evaluate_sql(sql: str, rules: list[dict],
+                 dialect: str | None = None) -> dict:
     """Evaluate ``sql`` against the loaded ``run_sql`` rules.
 
     ``rules`` are the raw rule mappings from the YAML policy files.
     Returns the structured verdict dict described in the README.
     """
     started = time.perf_counter()
-    report = inspect_sql(sql)
+    report = inspect_sql(sql, dialect=dialect)
 
     if not report.parse_ok:
         return _verdict(
