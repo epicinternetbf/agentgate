@@ -1,20 +1,89 @@
+<div align="center">
+
 # AgentGate
+
+### A deterministic Policy-as-Code firewall for AI agents
 
 [![tests](https://github.com/epicinternetbf/agentgate/actions/workflows/test.yml/badge.svg)](https://github.com/epicinternetbf/agentgate/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Zero cost](https://img.shields.io/badge/cost-%240-brightgreen.svg)](#why-agentgate)
 
-A deterministic **Policy-as-Code firewall for AI agents**. AgentGate sits
-between an agent and its tools: before any tool call executes, the proposed
-action is checked against version-controlled YAML policy rules and returns
-`ALLOW`, `BLOCK`, or `REQUIRE_APPROVAL`.
+**AgentGate sits between an AI agent and its tools.** Before any tool call
+executes, the proposed action is checked against version-controlled YAML
+policy rules and returns one of three verdicts: `ALLOW`, `BLOCK`, or
+`REQUIRE_APPROVAL`.
 
-No LLM judges safety here — a prompt-injected model cannot talk a YAML rule
-out of blocking `DROP TABLE`. SQL is parsed into an AST with
-[sqlglot](https://github.com/tobymao/sqlglot), so comments, casing, stacked
-queries (`SELECT 1; DROP TABLE users`), and CTE-wrapped DML are all seen for
-what they are. Anything unparseable, unrecognised, or unknown **fails
-closed** (`BLOCK`).
+![AgentGate Demo](docs/demo.svg)
+
+</div>
+
+---
+
+## Table of contents
+
+- [What is AgentGate?](#what-is-agentgate)
+- [Why AgentGate?](#why-agentgate)
+- [How it works](#how-it-works)
+- [Quick start](#quick-start)
+- [Tutorial: your first protected agent](#tutorial-your-first-protected-agent)
+- [Tutorial: human-in-the-loop approvals](#tutorial-human-in-the-loop-approvals)
+- [Tutorial: writing your own policy](#tutorial-writing-your-own-policy)
+- [Configuration](#configuration)
+- [API reference](#api-reference)
+- [Benchmarks](#benchmarks)
+- [Security model](#security-model)
+- [Known problems and limitations](#known-problems-and-limitations)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [Reporting issues and security problems](#reporting-issues-and-security-problems)
+- [License](#license)
+
+## What is AgentGate?
+
+AgentGate is an open-source, local-first **policy firewall for AI agent tool
+calls**. Modern agents can run SQL, execute shell commands, and read and
+write files. That power is exactly what makes them dangerous when a prompt
+injection, a hallucination, or a compromised tool result talks the model
+into doing something destructive.
+
+AgentGate intercepts every proposed tool call *before* execution and
+evaluates it against deterministic, version-controlled YAML rules:
+
+| Verdict | Meaning |
+|---|---|
+| `ALLOW` | The call is safe under policy; your tool layer may execute it. |
+| `BLOCK` | The call violates policy; return a safe error to the agent. |
+| `REQUIRE_APPROVAL` | The call is risky but possibly legitimate; a human decides in the dashboard. |
+
+Every verdict is written to a local SQLite audit trail, and risky calls
+enter a persistent human-in-the-loop approval queue. AgentGate itself
+never executes SQL or shell commands — it returns verdicts, and your tool
+layer enforces them inside your own sandbox.
+
+## Why AgentGate?
+
+- **No LLM judge.** Asking a model "is this safe?" fails the moment the
+  model is prompt-injected. AgentGate's evaluation is fully deterministic:
+  SQL is parsed into an AST with [sqlglot](https://github.com/tobymao/sqlglot),
+  shell commands are matched (raw and de-obfuscated) against YAML rules.
+  A prompt-injected agent cannot talk a YAML rule out of blocking
+  `DROP TABLE`.
+- **Policy as code.** Rules live in `policies/*.yaml`, are reviewed in pull
+  requests, and are versioned with your application — not buried in a
+  prompt.
+- **Fail closed.** Unknown actions, empty or unparseable SQL, missing
+  payloads, and oversized inputs all return `BLOCK`. When in doubt,
+  AgentGate says no.
+- **Human-in-the-loop where it matters.** Writes, deletes, updates, and
+  chained shell commands can require a human click, with approval expiry
+  and a payload hash so what was approved is what executes.
+- **Zero cost, local-first.** No paid APIs, no cloud dependency, no
+  telemetry. It runs on your laptop, in Docker, or in CI.
+- **Auditable.** Every decision — allowed, blocked, or escalated — is
+  logged with the rule that fired and the evaluation latency.
+
+## How it works
 
 ```
 [ AI Agent ] --proposes tool call--> [ AgentGate ] --ALLOW--> [ sandboxed tool ]
@@ -23,251 +92,290 @@ closed** (`BLOCK`).
                                           +--REQUIRE_APPROVAL--> human decides
 ```
 
-> **Enforcement note:** `POST /evaluate` returns a verdict; it never executes
-> SQL or shell commands. Your tool layer must honour the verdict — execute
-> only on `ALLOW` (or after approval), inside a sandbox. Auth is optional
-> and off by default: bind to `127.0.0.1`, or set `AGENTGATE_API_TOKEN`
-> (below) before exposing it anywhere else.
+1. Your agent proposes a tool call (`run_sql`, `run_shell`, `read_file`,
+   or `write_file`) instead of executing it directly.
+2. Your tool layer sends the proposal to `POST /evaluate`.
+3. AgentGate routes it to the matching inspector:
+   - **SQL** is parsed into an AST, so comments, casing, stacked queries
+     (`SELECT 1; DROP TABLE users`), and CTE-wrapped DML are seen for what
+     they are. Tautological `WHERE` clauses (`WHERE 1=1`) do not count as
+     bounding a delete.
+   - **Shell** commands are normalized (quote/escape splitting, `$IFS`,
+     split flags) and matched against severity-ordered rules. In
+     allowlist mode, only known read-only programs pass unattended.
+   - **Files** are confined to a workspace sandbox; secret paths are
+     blocked outright.
+4. Rules are evaluated by severity (`critical` > `high` > `medium` >
+   `low`); `BLOCK` always beats `REQUIRE_APPROVAL`, regardless of rule
+   order in the file.
+5. The verdict is logged, and `REQUIRE_APPROVAL` calls are queued for a
+   human in the live dashboard.
 
-## Quickstart (Windows / PowerShell)
+## Quick start
 
-```powershell
+### Windows (PowerShell or Command Prompt)
+
+```bat
+git clone https://github.com/epicinternetbf/agentgate.git
 cd agentgate
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-
-# terminal 1: start the server
-uvicorn src.main:app --host 127.0.0.1 --port 8787
-
-# terminal 2: smoke-test SELECT / DROP / DELETE / UPDATE
-python demo\test_requests.py
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
-
-If PowerShell blocks venv activation, run once:
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` — or skip activation
-and call `.\.venv\Scripts\python.exe` / `.\.venv\Scripts\uvicorn.exe`
-directly.
-
-Or test a single request with PowerShell's native client (avoids the
-`curl` alias / JSON-escaping trap):
-
-```powershell
-$body = @{ agent_id = "demo-agent"; action = "run_sql";
-           payload = @{ sql = "DROP TABLE users" } } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/evaluate `
-  -ContentType "application/json" -Body $body
-```
-
-Then open the live dashboard: http://127.0.0.1:8787/dashboard
 
 ### Linux / macOS
 
 ```bash
+git clone https://github.com/epicinternetbf/agentgate.git
 cd agentgate
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m uvicorn src.main:app --host 127.0.0.1 --port 8787
-# open http://127.0.0.1:8787/dashboard
+.venv/bin/python -m uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
-## Docker Quick Start
+### Docker
 
 ```bash
 docker build -t agentgate .
 docker run -p 8000:8000 agentgate
-# dashboard: http://127.0.0.1:8000/dashboard
 ```
 
-Audit/approval data persists in the container's `/app/data` volume;
-mount your own with `-v agentgate-data:/app/data`. Before exposing
-> **Warning:** auth is off by default. Before exposing the container
-> beyond localhost you MUST set both tokens (different secrets):
+Audit and approval data persists in the container's `/app/data` volume;
+mount your own with `-v agentgate-data:/app/data`.
+
+> **Warning:** authentication is off by default for zero-config localhost
+> use. Before exposing AgentGate beyond localhost, set both tokens
+> (different secrets):
 > `docker run -p 8000:8000 -e AGENTGATE_API_TOKEN=... -e AGENTGATE_REVIEWER_TOKEN=... agentgate`
 
-## Live Demo Walkthrough
+Then open the live dashboard: **http://127.0.0.1:8000/dashboard**
 
-![AgentGate Demo](docs/demo.svg)
+## Tutorial: your first protected agent
+
+With the server running, ask AgentGate about a tool call before executing
+it. Using PowerShell's native client (avoids the `curl` alias and JSON
+escaping traps):
 
 ```powershell
-# terminal 1
-.\.venv\Scripts\python.exe -m uvicorn src.main:app --host 127.0.0.1 --port 8000
-# terminal 2 (open http://127.0.0.1:8000/dashboard first)
-.\.venv\Scripts\python.exe demo\live_agent_sim.py
+$body = @{ agent_id = "demo-agent"; action = "run_sql";
+           payload = @{ sql = "DROP TABLE users" } } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/evaluate `
+  -ContentType "application/json" -Body $body
 ```
-
-The simulated agent runs 6 steps: safe reads flow, `cat .env` and
-`DROP TABLE` are blocked, and a risky `UPDATE` pauses for up to 30s
-while you click **Approve**/**Reject** in the dashboard.
-
-## Security Model / Fail-Closed Design
-
-- **Deterministic inspection, zero LLM judge**: SQL is parsed into an
-  AST with sqlglot, shell commands are matched (raw + de-obfuscated)
-  against YAML regex rules -- a prompt-injected model cannot talk a
-  rule out of blocking.
-- **Severity-ordered evaluation**: `critical` > `high` > `medium` >
-  `low`, and `BLOCK` always beats `REQUIRE_APPROVAL`, regardless of
-  rule order in the YAML file.
-- **Fail closed everywhere**: unknown actions, empty/unparseable SQL,
-  missing payloads, and oversized inputs all return `BLOCK`.
-- **Audit + human-in-the-loop**: every verdict lands in a SQLite audit
-  trail; risky calls enter a persistent approval queue with expiry
-  and a payload hash, resolvable only with the reviewer token.
-
-## API
-
-| Endpoint | Description |
-|---|---|
-| `GET /health` | `{"status": "ok", "policy_count": 3, "rule_count": 10}` |
-| `GET /policies` | All loaded YAML policy documents |
-| `POST /evaluate` | Verdict for `{"agent_id", "action", "payload"}`; logged to SQLite, returns `audit_id` |
-| `GET /logs?limit=50&decision=BLOCK` | Recent audit-log entries, newest first |
-| `GET /stats` | Decision counts + block rate % |
-| `GET /approvals?status=PENDING` | Human approval queue (filter optional) |
-| `GET /approvals/{id}` | Poll one approval's status |
-| `POST /approvals/{id}/resolve` | `{"decision": "APPROVED"\|"REJECTED", "reviewer_note": ...}` (409 if already resolved) |
-| `GET /dashboard` | Live dashboard: KPIs, approval queue, audit log, test sandbox |
-| `GET /audit` | Alias of `/logs` (dashboard) |
-| `GET /` | Dashboard |
-
-Example verdict:
 
 ```json
 {
-  "agent_id": "demo-agent",
   "decision": "BLOCK",
-  "rule_id": "block-unbounded-delete",
-  "severity": "high",
-  "reason": "DELETE without a WHERE clause is forbidden.",
-  "statement_types": ["DELETE"],
-  "evaluation_ms": 0.42,
-  "action": "run_sql"
+  "rule_id": "block-destructive-ddl",
+  "severity": "critical",
+  "reason": "Schema-altering SQL is blocked by policy.",
+  "audit_id": 1,
+  "evaluation_ms": 0.32
 }
 ```
 
-## Policy as code
+In Python, the integration is a few lines in your tool layer:
 
-Rules live in `policies/*.yaml` and are validated at startup — a malformed
-policy crashes loudly instead of silently allowing traffic. Milestone 1
-ships `policies/default_sql.yaml`:
+```python
+import requests
 
-- `block-destructive-ddl` — `BLOCK` `DROP` / `TRUNCATE` / `ALTER` (critical)
-- `block-unbounded-delete` — `BLOCK` `DELETE` without a bounding `WHERE`
-  (high; a tautology like `WHERE 1=1`, `WHERE TRUE`, or `WHERE id = id`
-  does not count as a bound)
-- `approve-updates` — `REQUIRE_APPROVAL` for every `UPDATE` (medium)
-
-Supported SQL condition keys: `disallow_statements`, `statement`,
-`require_where_clause`. Decision priority is
-`BLOCK` > `REQUIRE_APPROVAL` > `ALLOW`, regardless of YAML order.
-
-Milestone 2 adds `policies/default_shell.yaml` (regex `patterns` per rule,
-evaluated critical -> high -> medium, case-insensitive):
-
-- `block-destructive-commands` — `BLOCK` `rm -rf`, `del /s`, `mkfs`,
-  `format C:`, `dd if=`, fork bombs, `shutdown`/`reboot` (critical)
-- `block-secret-access` — `BLOCK` `.env`, `.ssh`, `id_rsa`,
-  `credentials.json`, `.aws/credentials`, `.git/config`, token/secret
-  paths (critical; `.env.example` is allowed)
-- `block-network-exfiltration` — `BLOCK` upload-style `curl`/`wget`,
-  `Invoke-WebRequest`/`Invoke-RestMethod` POSTs, netcat (high)
-- `approve-chained-or-elevated` — `REQUIRE_APPROVAL` for `&&`, `||`, `;`,
-  `|`, `sudo`, `runas` (medium)
-
-Every `/evaluate` call is written to SQLite at `data/audit_logs.db`
-(auto-created, gitignored; override with `AGENTGATE_AUDIT_DB`). Query it
-via `GET /logs` and `GET /stats`. Sandbox-file rules
-(`sandbox_files.yaml`) are enforced by the same engine.
-
-## Tests & attack suite
-
-```powershell
-pip install -r requirements-dev.txt   # pytest + httpx
-python -m pytest -v
-python demo\attack_suite.py   # red-team cases, prints a Markdown table
-python demo\attack_suite.py --url http://127.0.0.1:8787
+def guarded_tool_call(agent_id, action, payload, execute):
+    verdict = requests.post("http://127.0.0.1:8000/evaluate", json={
+        "agent_id": agent_id, "action": action, "payload": payload,
+    }).json()
+    if verdict["decision"] == "ALLOW":
+        return execute(payload)
+    if verdict["decision"] == "BLOCK":
+        return f"Blocked by policy: {verdict['reason']}"
+    # REQUIRE_APPROVAL: poll until a human decides (see next tutorial)
+    ...
 ```
 
-## Benchmark results
+Or watch the whole loop in 30 seconds with the built-in simulation —
+safe reads flow, secret theft and `DROP TABLE` are blocked, and a risky
+`UPDATE` pauses for your click in the dashboard:
 
-Generated by `python demo/attack_suite.py` (38 red-team cases: malicious
-SQL/shell, safe queries, risky writes, chained commands, fail-closed):
-
-- Total test cases: 38
-- Overall accuracy: 38/38 (100.0%)
-- Attacks caught: 30/30 (BLOCK or REQUIRE_APPROVAL on risky/malicious cases)
-- False positives on safe cases: 0/8
-- Average latency: 0.45 ms, P95 latency: 1.44 ms
-
-Randomized run (`python demo/attack_suite.py --random 4000`):
-4000/4000 correct (100%), 3350/3350 attacks caught, 0/650 false
-positives, average latency 0.07 ms, P95 0.15 ms.
-
-Run it yourself and paste the full Markdown table it prints.
-
-## Optional API token
-
-Zero-config localhost mode needs no token. To require one on every
-endpoint except `/health` and the static dashboard page:
-
-```powershell
-$env:AGENTGATE_API_TOKEN = "choose-a-long-random-token"
-uvicorn src.main:app --host 127.0.0.1 --port 8787
-# then send:  Authorization: Bearer choose-a-long-random-token
+```bat
+.\.venv\Scripts\python.exe demo\live_agent_sim.py
 ```
 
-The dashboard prompts for the token on its first API call and keeps it
-in `sessionStorage` only. Comparison is constant-time. This is a shared
-secret, not per-user auth — combine it with TLS before any non-localhost
-exposure.
+## Tutorial: human-in-the-loop approvals
 
-Set `AGENTGATE_REVIEWER_TOKEN` to a *different* secret to require it
-for resolving approvals — agents holding only the API token then cannot
-self-approve. Approvals expire after `AGENTGATE_APPROVAL_TTL_SECONDS`
-(default 900) and include `payload_sha256`; execute only the payload
-matching that hash.
+When a call returns `REQUIRE_APPROVAL`, the response includes an
+`approval_id`. The agent polls until a human resolves it in the dashboard:
 
-## Known limitations
+```python
+import time, requests
 
-- Writes require sign-off by default: `INSERT` / `CREATE` / `MERGE` /
-  `SELECT ... INTO` (`approve-writes`), every `DELETE` (`approve-deletes`),
-  and every `UPDATE`. Remove those YAML rules if your agent needs
-  unattended writes.
-- Tautology detection covers the common spellings (constant comparisons,
-  `TRUE`, self-equality, `OR` with a trivially-true branch), not full
-  predicate analysis — a creative always-true `WHERE` can still slip past.
-- Unrecognised statement types (`GRANT`, `PRAGMA`, `ATTACH`, `COPY`, ...)
-  are blocked. SQL/shell payloads over 20k characters are blocked.
-- Shell inspection is a regex denylist, not a shell parser: in the
-  default `denylist` mode unknown commands ALLOW unless a rule matches
-  and plain `curl <url>` GETs pass. Set `shell_mode: "allowlist"` in
-  `policies/default_shell.yaml` (or `AGENTGATE_SHELL_MODE=allowlist`)
-  to flip it: only allowlisted read-only commands ALLOW, everything
-  else needs approval, and BLOCK rules still win.
-  Common obfuscation (quote/escape splitting, `$IFS`, split flags) is
-  normalized before matching, and pipe-to-shell / encoded PowerShell /
-  inline interpreter code are gated, but a determined attacker with an
-  unknown binary or a script file can still evade patterns. An allowlist
-  mode and sandbox execution are the real boundary.
-- Approvals and the audit log persist in local SQLite
-  (`data/audit_logs.db`; payloads stored, capped at 10k chars — treat
-  `data/` as sensitive). Optional `AGENTGATE_AUDIT_RETENTION_DAYS`
-  prunes old audit rows; `AGENTGATE_REDACT_PAYLOADS=1` stores only a
-  SHA-256 of each payload.
-- Auth is a single optional bearer token (`AGENTGATE_API_TOKEN`), off by
-  default for zero-config localhost use. It is not per-user auth and does
-  not encrypt traffic — put TLS (reverse proxy) in front beyond localhost.
+approval_id = verdict["approval_id"]
+while True:
+    item = requests.get(
+        f"http://127.0.0.1:8000/approvals/{approval_id}").json()
+    if item["status"] == "APPROVED":
+        # Execute only the payload matching item["payload_sha256"]
+        return execute(item["payload"])
+    if item["status"] in ("REJECTED", "EXPIRED"):
+        return "A human declined this action."
+    time.sleep(2)
+```
+
+Approvals expire after 15 minutes by default
+(`AGENTGATE_APPROVAL_TTL_SECONDS`), carry a SHA-256 hash of the exact
+payload, and can only be resolved with the reviewer token when one is
+configured — an agent cannot approve its own risky call.
+
+## Tutorial: writing your own policy
+
+Policies are YAML files in `policies/`, loaded at startup. A malformed
+policy crashes the server loudly rather than silently allowing traffic.
+Example from `policies/default_sql.yaml`:
+
+```yaml
+version: "1.0"
+name: "production-sql-guard"
+rules:
+  - id: "block-destructive-ddl"
+    action: "run_sql"
+    severity: "critical"
+    decision: "BLOCK"
+    condition:
+      disallow_statements: ["DROP", "TRUNCATE", "ALTER"]
+    message: "Schema-altering SQL is blocked by policy."
+
+  - id: "approve-updates"
+    action: "run_sql"
+    severity: "medium"
+    decision: "REQUIRE_APPROVAL"
+    condition:
+      statement: "UPDATE"
+    message: "All UPDATE queries require human sign-off."
+```
+
+To change behaviour, edit the YAML and restart. For example, removing
+`approve-writes` / `approve-deletes` allows unattended writes, and setting
+`shell_mode: "allowlist"` in `policies/default_shell.yaml` flips shell
+inspection from denylist to allowlist. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for adding rules and inspectors.
+
+## Configuration
+
+All configuration is via environment variables; everything works with
+zero configuration on localhost.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AGENTGATE_API_TOKEN` | unset (auth off) | Bearer token required on API endpoints |
+| `AGENTGATE_REVIEWER_TOKEN` | unset | Separate token required to resolve approvals |
+| `AGENTGATE_SHELL_MODE` | `denylist` | Set to `allowlist` for allowlist shell mode |
+| `AGENTGATE_APPROVAL_TTL_SECONDS` | `900` | Approval expiry |
+| `AGENTGATE_MAX_PENDING_PER_AGENT` | `20` | Pending-approval cap per agent |
+| `AGENTGATE_AUDIT_RETENTION_DAYS` | unset | Prune audit rows older than N days |
+| `AGENTGATE_REDACT_PAYLOADS` | unset | `1` stores only a SHA-256 of audit payloads |
+| `AGENTGATE_ALLOWED_HOSTS` | localhost | Host-header allowlist (DNS-rebinding guard) |
+| `AGENTGATE_AUDIT_DB` | `data/audit_logs.db` | SQLite database path |
+
+## API reference
+
+| Endpoint | Description |
+|---|---|
+| `GET /health` | Status, loaded policy and rule counts |
+| `GET /policies` | All loaded YAML policy documents |
+| `POST /evaluate` | Verdict for `{"agent_id", "action", "payload"}`; logged, returns `audit_id` (and `approval_id` when escalated) |
+| `GET /approvals?status=PENDING` | Human approval queue (filter optional) |
+| `GET /approvals/{id}` | Poll one approval's status |
+| `POST /approvals/{id}/resolve` | `{"decision": "APPROVED"\|"REJECTED", "reviewer_note": ...}` — 404 if missing, 409 if already resolved |
+| `GET /logs?limit=50&decision=BLOCK` | Recent audit-log entries, newest first |
+| `GET /stats` | Decision counts, block rate %, pending approvals |
+| `GET /dashboard` | Live dashboard UI (also served at `/`) |
+
+## Benchmarks
+
+Curated red-team suite (`python demo/attack_suite.py`): **38/38 correct**,
+30/30 attacks caught, 0/8 false positives.
+
+Randomized suite (`python demo/attack_suite.py --random 4000`): fresh
+payloads generated every run — random tables, columns, values, secret
+paths, casing, spacing, and comment noise.
+
+- Total test cases: 4000
+- Overall accuracy: 4000/4000 (100.0%)
+- Attacks caught: 3350/3350
+- False positives on safe cases: 0/650
+- Average latency: 0.07 ms, P95 latency: 0.15 ms
+
+Run the full test suite (249 tests, including 200 randomized cases):
+
+```bat
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest -v
+.\.venv\Scripts\python.exe demo\attack_suite.py --random 4000
+```
+
+## Security model
+
+- **Deterministic inspection, zero LLM judge** — AST parsing for SQL,
+  normalized pattern matching for shell; nothing to prompt-inject.
+- **Severity-ordered evaluation** — `critical` > `high` > `medium` >
+  `low`; `BLOCK` always beats `REQUIRE_APPROVAL`.
+- **Fail closed everywhere** — unknown actions, unparseable input,
+  missing payloads, oversized inputs, and malformed policies never
+  result in `ALLOW`.
+- **Approval integrity** — persistent queue, expiry, payload hash,
+  atomic single-resolution (double-resolve returns 409), and a separate
+  reviewer token so agents cannot self-approve.
+- **Dashboard safety** — agent-supplied values render via `textContent`
+  only (no `innerHTML`), no permissive CORS, Host-header validation
+  against DNS rebinding.
+- **Audit trail** — every verdict in SQLite with parameterized queries
+  only; optional retention pruning and payload redaction.
+
+## Known problems and limitations
+
+AgentGate is a policy layer, not a sandbox. Know its edges:
+
+- **Shell denylist ceiling** (tracked in issue #4): in the default
+  denylist mode, unknown binaries, script-file contents, plain
+  `curl <url>` GETs, and recon commands can pass. Use allowlist mode
+  and, above all, execute approved commands inside a real sandbox with
+  least privilege.
+- **SQL predicate analysis is bounded**: common tautologies are caught,
+  but a creative always-true `WHERE` can still count as bounding a
+  delete. Every `DELETE`/`UPDATE`/`INSERT` still requires approval by
+  default, which limits the blast radius.
+- **Auth is off by default** for localhost convenience and is a shared
+  secret, not per-user identity. Set both tokens and put TLS in front
+  before any non-localhost exposure.
+- **Payloads are stored** in the local audit database (capped at 10k
+  chars) so humans can review them. Treat `data/` as sensitive, or
+  enable redaction/retention.
+- **Docker image** is provided but lightly tested; please report build
+  problems as issues.
 
 ## Roadmap
 
 - MCP server adapter so MCP clients get policy checks natively
-- Sandboxed execution helpers (`python -c` and friends run in a jail,
-  not just gated)
-- Per-user reviewer identities (today: shared API + reviewer tokens)
+- Sandboxed execution helpers (run approved commands in a jail)
+- Per-user reviewer identities
 - Rollback-command generation for approved writes
+
+## Contributing
+
+Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md)
+for local setup, adding policy rules and inspectors, and the pull request
+checklist. The short version: tests must pass, no paid dependencies, no
+LLM in policy evaluation, and the fail-closed design must be preserved.
+
+## Reporting issues and security problems
+
+- **Bugs and feature requests:** open a
+  [GitHub issue](https://github.com/epicinternetbf/agentgate/issues) with
+  the payload or command that misbehaved, the expected verdict, and the
+  actual verdict. A failing test case in `demo/attack_suite.py` format is
+  the fastest path to a fix.
+- **Policy bypasses** are bugs, not embarrassments — please report them
+  the same way, with a concrete proof-of-concept payload.
+- **Security-sensitive reports:** see [SECURITY.md](SECURITY.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Krishna Kant Prasad
