@@ -82,7 +82,31 @@ def _normalize(command: str) -> str:
     return text
 
 
-def evaluate_shell(command: Any, rules: list[dict]) -> dict:
+DEFAULT_ALLOWLIST = frozenset({
+    "ls", "dir", "pwd", "echo", "cat", "head", "tail", "grep", "rg",
+    "find", "git", "pytest", "whoami", "id", "uname", "hostname", "date",
+    "type", "gc", "get-content", "gci", "get-childitem", "select-string",
+    "where", "which", "test-path", "resolve-path", "wc", "sort", "uniq",
+    "diff", "stat", "file", "du", "df", "free", "uptime",
+})
+
+
+def _base_programs(normalized: str) -> list[str]:
+    """First program of each shell segment (env assignments skipped)."""
+    programs = []
+    for segment in re.split(r"&&|\|\||;|\||\n", normalized):
+        tokens = segment.strip().split()
+        while tokens and re.fullmatch(r"[A-Za-z_]\w*=\S*", tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        prog = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        programs.append(prog[:-4] if prog.endswith(".exe") else prog)
+    return programs
+
+
+def evaluate_shell(command: Any, rules: list[dict], mode: str = "denylist",
+                   allowlist: Any = None) -> dict:
     """Evaluate ``command`` against the loaded ``run_shell`` rules.
 
     ``rules`` are the raw rule mappings from the YAML policy files.
@@ -144,6 +168,22 @@ def evaluate_shell(command: Any, rules: list[dict]) -> dict:
                     str(pattern),
                     started,
                 )
+
+    if str(mode).lower() == "allowlist":
+        allowed = {str(a).lower() for a in (allowlist or DEFAULT_ALLOWLIST)}
+        programs = _base_programs(normalized)
+        # Redirects write files: never auto-allow, even for echo/cat.
+        if programs and all(prog in allowed for prog in programs) \
+                and ">" not in normalized:
+            return _verdict(
+                "ALLOW", None, "low",
+                "Allowlisted read-only command; allowed.", None, started,
+            )
+        return _verdict(
+            "REQUIRE_APPROVAL", "allowlist-unknown-command", "medium",
+            "Command is not on the shell allowlist; human sign-off required.",
+            None, started,
+        )
 
     return _verdict(
         "ALLOW",

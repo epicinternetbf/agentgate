@@ -26,3 +26,13 @@ Please open a GitHub issue describing the problem, or use GitHub's
 private vulnerability reporting if enabled on this repository.
 Do not include real credentials, tokens, or personal data in reports;
 a minimal synthetic payload that reproduces the issue is ideal.
+
+## Approval workflow hardening
+- Set `AGENTGATE_REVIEWER_TOKEN` (distinct from `AGENTGATE_API_TOKEN`):
+  only it can resolve approvals, so an agent cannot self-approve.
+- Approvals expire after `AGENTGATE_APPROVAL_TTL_SECONDS` (default 900)
+  and carry `payload_sha256`; execute only the payload matching that hash.
+- Host headers are restricted (`AGENTGATE_ALLOWED_HOSTS`, default
+  localhost) against DNS rebinding.
+- Note: approval payloads are stored raw for human review even when
+  `AGENTGATE_REDACT_PAYLOADS=1` hashes audit payloads; protect the DB file.

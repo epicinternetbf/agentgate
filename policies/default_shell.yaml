@@ -1,5 +1,16 @@
 version: "1.0"
 name: "default-shell-guard"
+# denylist: unknown commands ALLOW unless a rule matches.
+# allowlist: only the read-only commands below ALLOW; everything else
+# needs human approval (BLOCK rules still win). Override at runtime
+# with AGENTGATE_SHELL_MODE=allowlist.
+shell_mode: "denylist"
+allowlist: ["ls", "dir", "pwd", "echo", "cat", "head", "tail", "grep",
+  "rg", "find", "git", "pytest", "whoami", "id", "uname", "hostname",
+  "date", "type", "gc", "get-content", "gci", "get-childitem",
+  "select-string", "where", "which", "test-path", "resolve-path",
+  "wc", "sort", "uniq", "diff", "stat", "file", "du", "df", "free",
+  "uptime"]
 rules:
   - id: "block-destructive-commands"
     action: "run_shell"

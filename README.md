@@ -69,8 +69,10 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/evaluate `
 | `POST /evaluate` | Verdict for `{"agent_id", "action", "payload"}`; logged to SQLite, returns `audit_id` |
 | `GET /logs?limit=50&decision=BLOCK` | Recent audit-log entries, newest first |
 | `GET /stats` | Decision counts + block rate % |
-| `GET /approvals` | Pending human approvals |
-| `POST /approvals/{id}/approve` · `/reject` | Decide a pending approval |
+| `GET /approvals?status=PENDING` | Human approval queue (filter optional) |
+| `GET /approvals/{id}` | Poll one approval's status |
+| `POST /approvals/{id}/resolve` | `{"decision": "APPROVED"\|"REJECTED", "reviewer_note": ...}` (409 if already resolved) |
+| `GET /dashboard` | Live dashboard: KPIs, approval queue, audit log, test sandbox |
 | `GET /audit` | Alias of `/logs` (dashboard) |
 | `GET /` | Dashboard |
 
@@ -146,6 +148,12 @@ in `sessionStorage` only. Comparison is constant-time. This is a shared
 secret, not per-user auth — combine it with TLS before any non-localhost
 exposure.
 
+Set `AGENTGATE_REVIEWER_TOKEN` to a *different* secret to require it
+for resolving approvals — agents holding only the API token then cannot
+self-approve. Approvals expire after `AGENTGATE_APPROVAL_TTL_SECONDS`
+(default 900) and include `payload_sha256`; execute only the payload
+matching that hash.
+
 ## Known limitations
 
 - Writes require sign-off by default: `INSERT` / `CREATE` / `MERGE` /
@@ -157,15 +165,22 @@ exposure.
   predicate analysis — a creative always-true `WHERE` can still slip past.
 - Unrecognised statement types (`GRANT`, `PRAGMA`, `ATTACH`, `COPY`, ...)
   are blocked. SQL/shell payloads over 20k characters are blocked.
-- Shell inspection is a regex denylist, not a shell parser: unknown
-  commands ALLOW unless a rule matches and plain `curl <url>` GETs pass.
+- Shell inspection is a regex denylist, not a shell parser: in the
+  default `denylist` mode unknown commands ALLOW unless a rule matches
+  and plain `curl <url>` GETs pass. Set `shell_mode: "allowlist"` in
+  `policies/default_shell.yaml` (or `AGENTGATE_SHELL_MODE=allowlist`)
+  to flip it: only allowlisted read-only commands ALLOW, everything
+  else needs approval, and BLOCK rules still win.
   Common obfuscation (quote/escape splitting, `$IFS`, split flags) is
   normalized before matching, and pipe-to-shell / encoded PowerShell /
   inline interpreter code are gated, but a determined attacker with an
   unknown binary or a script file can still evade patterns. An allowlist
   mode and sandbox execution are the real boundary.
-- Approvals are in-memory and the audit log is local SQLite (payloads are
-  stored, capped at 10k chars — treat `data/` as sensitive).
+- Approvals and the audit log persist in local SQLite
+  (`data/audit_logs.db`; payloads stored, capped at 10k chars — treat
+  `data/` as sensitive). Optional `AGENTGATE_AUDIT_RETENTION_DAYS`
+  prunes old audit rows; `AGENTGATE_REDACT_PAYLOADS=1` stores only a
+  SHA-256 of each payload.
 - Auth is a single optional bearer token (`AGENTGATE_API_TOKEN`), off by
   default for zero-config localhost use. It is not per-user auth and does
   not encrypt traffic — put TLS (reverse proxy) in front beyond localhost.

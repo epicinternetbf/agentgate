@@ -16,6 +16,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -72,11 +73,26 @@ class AuditLogger:
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
+    def _prune(self, conn: sqlite3.Connection) -> None:
+        days = os.environ.get("AGENTGATE_AUDIT_RETENTION_DAYS")
+        if days:
+            try:
+                cutoff = float(days)
+            except ValueError:
+                return
+            from datetime import timedelta
+            stamp = (datetime.now(timezone.utc)
+                     - timedelta(days=cutoff)).isoformat().replace("+00:00", "Z")
+            conn.execute("DELETE FROM audit_logs WHERE timestamp < ?", (stamp,))
+
     def log_decision(
         self, agent_id: str, action: str, payload: dict, verdict: dict
     ) -> int:
         """Record one verdict; returns the new audit row ID."""
         payload_json = json.dumps(payload, default=str)
+        if os.environ.get("AGENTGATE_REDACT_PAYLOADS") == "1":
+            digest = hashlib.sha256(payload_json.encode()).hexdigest()
+            payload_json = json.dumps({"redacted_sha256": digest})
         if len(payload_json) > _MAX_PAYLOAD_CHARS:
             payload_json = payload_json[:_MAX_PAYLOAD_CHARS] + "...[truncated]"
         with self._lock, closing(self._connect()) as conn, conn:
@@ -96,6 +112,7 @@ class AuditLogger:
                     verdict.get("evaluation_ms"),
                 ),
             )
+            self._prune(conn)
             return int(cursor.lastrowid)
 
     def get_recent_logs(

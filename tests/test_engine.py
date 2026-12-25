@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.engine import PolicyEngine  # noqa: E402
+from src.approval import ApprovalQueue  # noqa: E402
 from src.logger import AuditLogger  # noqa: E402
 from src.main import is_authorized  # noqa: E402
 
@@ -301,5 +302,172 @@ class TestAuditHardening(unittest.TestCase):
             "run_sql", {"sql": "SELECT " + "a," * 20000 + "b"})["decision"], "BLOCK")
 
 
+class TestAllowlistMode(unittest.TestCase):
+    def setUp(self):
+        import os
+        os.environ["AGENTGATE_SHELL_MODE"] = "allowlist"
+        self.engine = PolicyEngine(ROOT / "policies", ROOT / "workspace")
+
+    def tearDown(self):
+        import os
+        os.environ.pop("AGENTGATE_SHELL_MODE", None)
+
+    def check(self, cmd, expected):
+        self.assertEqual(
+            self.engine.evaluate("run_shell", {"command": cmd})["decision"],
+            expected, cmd)
+
+    def test_allowlisted_readonly_allowed(self):
+        for cmd in ("ls -la", "git status", "pytest -q", "cat README.md"):
+            self.check(cmd, "ALLOW")
+
+    def test_unknown_requires_approval(self):
+        for cmd in ("some-unknown-tool --x", "curl https://example.com",
+                    "python script.py", "echo hi > file.txt"):
+            self.check(cmd, "REQUIRE_APPROVAL")
+
+    def test_block_still_wins(self):
+        self.check("rm -rf /", "BLOCK")
+        self.check("cat .env", "BLOCK")
+
+
+class TestPersistentApprovals(unittest.TestCase):
+    def test_approvals_survive_restart_with_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "audit.db"
+            item = ApprovalQueue(db_path=db).create(
+                "run_shell", {"command": "ls && whoami"}, "r", "m")
+            reopened = ApprovalQueue(db_path=db)  # simulated restart
+            self.assertEqual([i.id for i in reopened.list("pending")],
+                             [item.id])
+            decided = reopened.decide(item.id, True, decided_by="operator")
+            self.assertEqual(decided.status, "approved")
+            again = ApprovalQueue(db_path=db).get(item.id)
+            self.assertEqual(again.status, "approved")
+            self.assertEqual(again.decided_by, "operator")
+            self.assertIsNotNone(again.decided_at)
+
+
+class TestMilestone3Approvals(unittest.TestCase):
+    def test_pending_approvals_lifecycle(self):
+        from src.approval import (AlreadyResolvedError, ApprovalStore)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ApprovalStore(Path(tmp) / "audit.db")
+            approval_id = store.create_approval(
+                7, "demo-agent", "run_sql",
+                {"sql": "UPDATE users SET role='admin' WHERE id=1"},
+                {"rule_id": "approve-updates", "severity": "medium",
+                 "reason": "sign-off"})
+            self.assertIsInstance(approval_id, int)
+            pending = store.list_approvals(status="PENDING")
+            self.assertEqual([p["id"] for p in pending], [approval_id])
+            self.assertEqual(pending[0]["audit_id"], 7)
+            resolved = store.resolve_approval(
+                approval_id, "APPROVED", "looks fine")
+            self.assertEqual(resolved["status"], "APPROVED")
+            self.assertEqual(resolved["reviewer_note"], "looks fine")
+            self.assertIsNotNone(resolved["resolved_at"])
+            with self.assertRaises(AlreadyResolvedError):
+                store.resolve_approval(approval_id, "REJECTED")
+            self.assertIsNone(store.resolve_approval(9999, "APPROVED"))
+            with self.assertRaises(ValueError):
+                store.resolve_approval(approval_id, "MAYBE")
+            self.assertEqual(store.pending_count(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestApprovalHardening(unittest.TestCase):
+    def test_concurrent_double_resolve_one_wins(self):
+        import threading
+        from src.approval import ApprovalStore, AlreadyResolvedError
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ApprovalStore(Path(tmp) / "a.db")
+            aid = store.create_approval(1, "a", "run_sql", {"sql": "x"},
+                                        {"rule_id": "r"})
+            results = []
+            def go():
+                try:
+                    store.resolve_approval(aid, "APPROVED"); results.append(200)
+                except AlreadyResolvedError:
+                    results.append(409)
+            threads = [threading.Thread(target=go) for _ in range(10)]
+            [t.start() for t in threads]; [t.join() for t in threads]
+            self.assertEqual(sorted(results), [200] + [409] * 9)
+
+    def test_expired_approval_cannot_resolve(self):
+        import os, sqlite3
+        from src.approval import ApprovalStore, AlreadyResolvedError
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "a.db"
+            store = ApprovalStore(db)
+            aid = store.create_approval(1, "a", "run_sql", {}, {})
+            conn = sqlite3.connect(db)
+            conn.execute("UPDATE pending_approvals SET expires_at="
+                         "'2000-01-01T00:00:00Z' WHERE id=?", (aid,))
+            conn.commit(); conn.close()
+            self.assertEqual(store.get_approval(aid)["status"], "EXPIRED")
+            with self.assertRaises(AlreadyResolvedError):
+                store.resolve_approval(aid, "APPROVED")
+
+    def test_payload_hash_and_parsed_payload(self):
+        import hashlib, json
+        from src.approval import ApprovalStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ApprovalStore(Path(tmp) / "a.db")
+            aid = store.create_approval(1, "a", "run_sql",
+                                        {"sql": "UPDATE t SET x=1"}, {})
+            item = store.get_approval(aid)
+            self.assertEqual(item["payload"], {"sql": "UPDATE t SET x=1"})
+            self.assertEqual(item["payload_sha256"], hashlib.sha256(
+                item["payload_json"].encode()).hexdigest())
+
+    def test_dashboard_no_innerhtml(self):
+        html = (ROOT / "demo" / "dashboard.html").read_text()
+        self.assertNotIn("innerHTML", html)
+
+    def test_reviewer_token_separation(self):
+        # Live server (stdlib only): agent/no token cannot resolve,
+        # reviewer token can.
+        import json, os, subprocess, time, urllib.request, urllib.error
+        env = {**os.environ, "AGENTGATE_REVIEWER_TOKEN": "reviewer-secret",
+               "AGENTGATE_AUDIT_DB": "/tmp/ag-reviewer-test.db"}
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "src.main:app",
+             "--host", "127.0.0.1", "--port", "8791"],
+            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        def call(path, body, token=None):
+            req = urllib.request.Request(
+                "http://127.0.0.1:8791" + path,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json",
+                         **({"Authorization": f"Bearer {token}"}
+                            if token else {})}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, {}
+        try:
+            for _ in range(50):
+                try:
+                    urllib.request.urlopen(
+                        "http://127.0.0.1:8791/health", timeout=2); break
+                except Exception:
+                    time.sleep(0.2)
+            _, v = call("/evaluate", {"agent_id": "a", "action": "run_sql",
+                        "payload": {"sql": "UPDATE t SET x=1 WHERE id=1"}})
+            aid = v["approval_id"]
+            self.assertEqual(call(f"/approvals/{aid}/resolve",
+                                  {"decision": "APPROVED"})[0], 401)
+            self.assertEqual(call(f"/approvals/{aid}/resolve",
+                                  {"decision": "APPROVED"},
+                                  token="agent-token")[0], 401)
+            self.assertEqual(call(f"/approvals/{aid}/resolve",
+                                  {"decision": "APPROVED"},
+                                  token="reviewer-secret")[0], 200)
+        finally:
+            proc.terminate()

@@ -12,10 +12,11 @@ Endpoints
                                         (logged to SQLite; returns audit_id)
     GET  /logs?limit=50&decision=BLOCK  recent audit log entries
     GET  /stats                         decision counts + block rate
-    GET  /approvals                     pending human approvals
-    POST /approvals/{id}/approve|reject decide a pending approval
+    GET  /approvals?status=PENDING      human approval queue
+    GET  /approvals/{id}                poll one approval's status
+    POST /approvals/{id}/resolve        APPROVED / REJECTED + note
     GET  /audit                         alias of /logs (dashboard)
-    GET  /                              dashboard
+    GET  /dashboard                     live dashboard UI (also at /)
 
 IMPORTANT: /evaluate only returns a verdict -- it never executes SQL
 or shell commands. Your tool layer must enforce the verdict: execute
@@ -32,29 +33,36 @@ from __future__ import annotations
 
 import os
 import secrets
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from .approval import ApprovalQueue
+from .approval import AlreadyResolvedError, ApprovalStore
 from .engine import REQUIRE_APPROVAL, PolicyEngine
 from .logger import AuditLogger
 
 ROOT = Path(__file__).resolve().parent.parent
 
 engine = PolicyEngine()
-approvals = ApprovalQueue()
+approvals = ApprovalStore()
 audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
 
-app = FastAPI(title="AgentGate", version="0.2.0")
+app = FastAPI(title="AgentGate", version="0.3.1")
+# DNS-rebinding guard: only local Host headers by default.
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=[h.strip() for h in os.environ.get(
+        "AGENTGATE_ALLOWED_HOSTS",
+        "127.0.0.1,localhost,testserver").split(",") if h.strip()],
+)
 
 # Paths reachable without a token: liveness, and the static dashboard
 # shell (no data in it; every API call it makes is still checked).
-PUBLIC_PATHS = frozenset({"/health", "/"})
+PUBLIC_PATHS = frozenset({"/health", "/", "/dashboard"})
 
 
 def is_authorized(authorization: str | None, token: str | None) -> bool:
@@ -77,6 +85,18 @@ def is_authorized(authorization: str | None, token: str | None) -> bool:
 async def require_token(request: Request, call_next):
     # Read per-request so the token can be rotated / tests can toggle it.
     token = os.environ.get("AGENTGATE_API_TOKEN")
+    reviewer_token = os.environ.get("AGENTGATE_REVIEWER_TOKEN")
+    if (reviewer_token and request.method == "POST"
+            and request.url.path.startswith("/approvals/")
+            and request.url.path.rsplit("/", 1)[-1]
+            in ("resolve", "approve", "reject")
+            and not is_authorized(
+                request.headers.get("authorization"), reviewer_token)):
+        return JSONResponse(
+            {"detail": "reviewer authorization required"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if request.url.path not in PUBLIC_PATHS and not is_authorized(
         request.headers.get("authorization"), token
     ):
@@ -117,14 +137,38 @@ def policies() -> dict:
 @app.post("/evaluate")
 def evaluate(req: EvaluateRequest) -> dict:
     verdict = engine.evaluate(req.action, req.payload)
-    audit_id = audit.log_decision(req.agent_id, req.action, req.payload, verdict)
-
-    result = {"agent_id": req.agent_id, "audit_id": audit_id, **verdict}
+    approval_id = None
     if verdict["decision"] == REQUIRE_APPROVAL:
-        item = approvals.create(
-            req.action, req.payload, verdict["rule_id"], verdict["reason"]
-        )
-        result["approval_id"] = item.id
+        cap = int(os.environ.get("AGENTGATE_MAX_PENDING_PER_AGENT", "20"))
+        if approvals.pending_for_agent(req.agent_id) >= cap:
+            raise HTTPException(
+                status_code=429,
+                detail="too many pending approvals for this agent")
+        try:
+            # Approval first: if it fails, no orphaned audit row and no
+            # REQUIRE_APPROVAL verdict the agent cannot poll.
+            approval_id = approvals.create_approval(
+                None, req.agent_id, req.action, req.payload, verdict)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="approval queue unavailable; action not approved",
+            ) from exc
+    try:
+        audit_id = audit.log_decision(
+            req.agent_id, req.action, req.payload, verdict)
+    except Exception as exc:
+        if approval_id is not None:
+            approvals.delete_approval(approval_id)
+        raise HTTPException(
+            status_code=503, detail="audit log unavailable") from exc
+    if approval_id is not None:
+        approvals.set_audit_id(approval_id, audit_id)
+    result = {"agent_id": req.agent_id, "audit_id": audit_id, **verdict}
+    if approval_id is not None:
+        result["approval_id"] = approval_id
+        result["approval_status"] = "PENDING"
+        result["status"] = "PENDING"
     return result
 
 
@@ -138,28 +182,56 @@ def logs(
 
 @app.get("/stats")
 def stats() -> dict:
-    return audit.get_stats()
+    return {**audit.get_stats(),
+            "pending_approvals": approvals.pending_count()}
+
+
+class ResolveRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    decision: Literal["APPROVED", "REJECTED"]
+    reviewer_note: str | None = Field(default=None, max_length=1000)
 
 
 @app.get("/approvals")
-def list_approvals() -> list[dict]:
-    return [asdict(item) for item in approvals.list("pending")]
+def list_approvals_endpoint(
+    status: Literal["PENDING", "APPROVED", "REJECTED", "EXPIRED"] | None = None,
+    limit: int = Query(50, ge=1, le=500),
+) -> list[dict]:
+    return approvals.list_approvals(status=status, limit=limit)
 
 
-@app.post("/approvals/{approval_id}/approve")
-def approve(approval_id: str) -> dict:
-    item = approvals.decide(approval_id, True)
+@app.get("/approvals/{approval_id}")
+def get_approval_endpoint(approval_id: int) -> dict:
+    item = approvals.get_approval(approval_id)
     if item is None:
         raise HTTPException(status_code=404, detail="approval not found")
-    return asdict(item)
+    return item
+
+
+@app.post("/approvals/{approval_id}/resolve")
+def resolve_approval_endpoint(approval_id: int, req: ResolveRequest) -> dict:
+    try:
+        item = approvals.resolve_approval(
+            approval_id, req.decision, req.reviewer_note)
+    except AlreadyResolvedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="approval not found")
+    return item
+
+
+# Legacy approve/reject shortcuts (pre-Milestone-3 dashboard).
+@app.post("/approvals/{approval_id}/approve")
+def approve(approval_id: int) -> dict:
+    return resolve_approval_endpoint(
+        approval_id, ResolveRequest(decision="APPROVED"))
 
 
 @app.post("/approvals/{approval_id}/reject")
-def reject(approval_id: str) -> dict:
-    item = approvals.decide(approval_id, False)
-    if item is None:
-        raise HTTPException(status_code=404, detail="approval not found")
-    return asdict(item)
+def reject(approval_id: int) -> dict:
+    return resolve_approval_endpoint(
+        approval_id, ResolveRequest(decision="REJECTED"))
 
 
 @app.get("/audit")
@@ -167,8 +239,14 @@ def audit_log(limit: int = Query(100, ge=1, le=500)) -> list[dict]:
     return audit.get_recent_logs(limit=limit)
 
 
+@app.get("/dashboard", response_class=FileResponse)
+def dashboard() -> FileResponse:
+    return FileResponse(ROOT / "demo" / "dashboard.html",
+                        media_type="text/html")
+
+
 @app.get("/", response_class=HTMLResponse)
-def dashboard() -> str:
+def dashboard_root() -> str:
     return (ROOT / "demo" / "dashboard.html").read_text(encoding="utf-8")
 
 

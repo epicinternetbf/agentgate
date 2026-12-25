@@ -1,96 +1,254 @@
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AgentGate Dashboard</title>
 <style>
- body{font-family:system-ui,sans-serif;margin:2rem;background:#0f1115;color:#e8eaf0}
- h1{font-size:1.4rem} .card{background:#1a1e27;border-radius:12px;padding:1rem;margin:1rem 0}
- .ALLOW{color:#4ade80}.BLOCK{color:#f87171}.REQUIRE_APPROVAL{color:#fbbf24}
- table{width:100%;border-collapse:collapse;font-size:.9rem}
- td,th{padding:.4rem;border-bottom:1px solid #2a2f3a;text-align:left}
- button{background:#2a2f3a;color:#fff;border:0;border-radius:8px;padding:.4rem .8rem;cursor:pointer}
- code{color:#93c5fd}
-</style></head><body>
-<h1>🛡️ AgentGate</h1>
-<div class="card"><h2>Pending approvals</h2><div id="approvals">Loading…</div></div>
-<div class="card"><h2>Recent audit log</h2><div id="audit">Loading…</div></div>
-<script>
-// Agent-supplied values are untrusted: render them only via textContent,
-// never innerHTML or inline handlers, so a payload cannot inject markup.
-const DECISIONS = new Set(['ALLOW', 'BLOCK', 'REQUIRE_APPROVAL']);
+  :root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#e6edf3;
+        --muted:#8b949e;--green:#3fb950;--red:#f85149;--amber:#d29922;
+        --blue:#58a6ff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  header{padding:20px 24px 4px}
+  h1{margin:0;font-size:24px} h2{font-size:16px;margin:0 0 12px}
+  .sub{color:var(--muted);font-size:13px;margin-top:4px}
+  main{padding:16px 24px 32px;display:grid;gap:16px;max-width:1200px;margin:auto}
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+  .card{background:var(--card);border:1px solid var(--border);
+        border-radius:10px;padding:16px}
+  .kpi .num{font-size:30px;font-weight:700}
+  .kpi .label{color:var(--muted);font-size:12px;text-transform:uppercase;
+              letter-spacing:.06em;margin-top:2px}
+  .approval{border:1px solid var(--border);border-radius:8px;
+            padding:12px;margin-bottom:10px}
+  .meta{color:var(--muted);font-size:12px;margin:4px 0}
+  code,pre{font-family:ui-monospace,Consolas,monospace}
+  pre{background:#0d1117;border:1px solid var(--border);border-radius:6px;
+      padding:10px;overflow-x:auto;font-size:13px;margin:8px 0}
+  button{border:0;border-radius:6px;padding:7px 16px;font-weight:600;
+         cursor:pointer;margin-right:8px}
+  .approve{background:var(--green);color:#06280f}
+  .reject{background:var(--red);color:#2b0705}
+  .filters button{background:transparent;color:var(--muted);
+                  border:1px solid var(--border)}
+  .filters button.active{color:var(--text);border-color:var(--blue)}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border);
+        vertical-align:top}
+  th{color:var(--muted);font-weight:600}
+  .badge{padding:2px 8px;border-radius:20px;font-size:11px;font-weight:700}
+  .ALLOW{background:#12351d;color:var(--green)}
+  .BLOCK{background:#3d1512;color:var(--red)}
+  .REQUIRE_APPROVAL{background:#3a2d0d;color:var(--amber)}
+  .payload{max-width:420px;overflow:hidden;text-overflow:ellipsis;
+           white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
+  select,textarea,input{background:#0d1117;color:var(--text);
+    border:1px solid var(--border);border-radius:6px;padding:8px;width:100%}
+  .sandbox{display:grid;gap:8px}
+  .empty{color:var(--muted);font-size:13px}
+.banner{background:#7f1d1d;color:#fecaca;padding:10px 14px;border-radius:8px;margin-bottom:14px}
+  </style>
+</head>
+<body>
+<header>
+  <h1>AgentGate</h1>
+  <div class="sub">Policy-as-Code firewall — live approvals &amp; audit log
+    (refreshes every 3s)</div>
+</header>
+<main>
+  <div id="banner" class="banner" hidden></div>
+  <section class="kpis" id="kpis"></section>
 
-function el(tag, text, className){
+  <section class="card">
+    <h2>Pending Approvals Queue</h2>
+    <div id="approvals"><div class="empty">Loading…</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Quick Test Sandbox</h2>
+    <div class="sandbox">
+      <select id="sb-action">
+        <option value="run_sql">run_sql</option>
+        <option value="run_shell">run_shell</option>
+      </select>
+      <textarea id="sb-input" rows="2">UPDATE users SET role='admin' WHERE id=1;</textarea>
+      <div><button class="approve" id="sb-send">Evaluate</button>
+      <span class="meta" id="sb-result"></span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Live Audit Log</h2>
+    <div class="filters" id="filters" style="margin-bottom:10px">
+      <button data-f="ALL" class="active">ALL</button>
+      <button data-f="BLOCK">BLOCK</button>
+      <button data-f="ALLOW">ALLOW</button>
+      <button data-f="REQUIRE_APPROVAL">REQUIRE_APPROVAL</button>
+    </div>
+    <table>
+      <thead><tr><th>Time</th><th>Agent</th><th>Action</th><th>Decision</th>
+      <th>Rule</th><th>ms</th><th>Payload</th></tr></thead>
+      <tbody id="logs"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+"use strict";
+// Agent-supplied values are untrusted: render only via textContent.
+let logFilter = "ALL";
+let lastApprovalIds = "";
+function banner(msg) {
+  const b = document.getElementById("banner");
+  b.hidden = !msg; b.textContent = msg || "";
+}
+
+async function api(path, options = {}) {
+  const headers = {...(options.headers || {})};
+  const token = sessionStorage.getItem("agentgate_token");
+  if (token) headers["Authorization"] = "Bearer " + token;
+  let resp = await fetch(path, {...options, headers});
+  if (resp.status === 401) {
+    const entered = prompt("AgentGate API token:");
+    if (entered) {
+      sessionStorage.setItem("agentgate_token", entered);
+      headers["Authorization"] = "Bearer " + entered;
+      resp = await fetch(path, {...options, headers});
+    }
+  }
+  return resp;
+}
+function el(tag, text, cls) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
-  if (className) node.className = className;
+  if (cls) node.className = cls;
   return node;
 }
 
-// When AGENTGATE_API_TOKEN is set on the server, API calls need it.
-// Kept in sessionStorage only (gone when the tab closes), never sent
-// anywhere except back to this origin as a Bearer header.
-async function api(path, options = {}){
-  const send = () => {
-    const token = sessionStorage.getItem('agentgate_token');
-    const headers = token ? {Authorization: 'Bearer ' + token} : {};
-    return fetch(path, {...options, headers});
-  };
-  let response = await send();
-  if (response.status === 401) {
-    const token = prompt('AgentGate API token:');
-    if (token) {
-      sessionStorage.setItem('agentgate_token', token);
-      response = await send();
-    }
-  }
-  return response;
+async function refreshStats() {
+  const s = await (await api("/stats")).json();
+  const cards = [
+    ["Total Intercepted", s.total_requests],
+    ["Allowed", s.allowed_count],
+    ["Blocked", s.blocked_count],
+    ["Pending Approvals", s.pending_approvals ?? 0],
+    ["Block Rate %", s.block_rate_percent + "%"],
+  ];
+  const wrap = document.getElementById("kpis");
+  wrap.replaceChildren(...cards.map(([label, num]) => {
+    const card = el("div", undefined, "card kpi");
+    card.append(el("div", String(num), "num"), el("div", label, "label"));
+    return card;
+  }));
 }
 
-async function refresh(){
-  const approvals = await (await api('/approvals')).json();
-  const approvalsBox = document.getElementById('approvals');
-  approvalsBox.replaceChildren();
-  if (!approvals.length) {
-    approvalsBox.append(el('p', 'Nothing pending.'));
-  } else {
-    for (const a of approvals) {
-      const row = el('p');
-      row.append(el('code', a.action), document.createTextNode(' ' + JSON.stringify(a.payload) + ' '));
-      for (const verb of ['approve', 'reject']) {
-        const button = el('button', verb === 'approve' ? 'Approve' : 'Reject');
-        button.addEventListener('click', () => decide(a.id, verb));
-        row.append(button, document.createTextNode(' '));
-      }
-      approvalsBox.append(row);
+async function resolveApproval(id, decision, note) {
+  const headers = {"Content-Type": "application/json"};
+  const rt = sessionStorage.getItem("agentgate_reviewer_token");
+  if (rt) headers["Authorization"] = "Bearer " + rt;
+  let resp = await fetch(`/approvals/${id}/resolve`, {
+    method: "POST", headers,
+    body: JSON.stringify({decision, reviewer_note: note || "via dashboard"}),
+  });
+  if (resp.status === 401) {
+    const entered = prompt("Reviewer token (separate from agent token):");
+    if (entered) {
+      sessionStorage.setItem("agentgate_reviewer_token", entered);
+      headers["Authorization"] = "Bearer " + entered;
+      resp = await fetch(`/approvals/${id}/resolve`,
+        {method: "POST", headers, body: JSON.stringify(
+          {decision, reviewer_note: note || "via dashboard"})});
     }
   }
+  if (!resp.ok) banner(`Resolve failed (${resp.status}) — refresh and retry.`);
+  lastApprovalIds = "";
+  refresh();
+}
 
-  const audit = await (await api('/logs?limit=50')).json();
-  const table = el('table');
-  const header = el('tr');
-  for (const label of ['Time', 'Agent', 'Action', 'Decision', 'Rule', 'Payload']) {
-    header.append(el('th', label));
+async function refreshApprovals() {
+  const items = await (await api("/approvals?status=PENDING")).json();
+  const ids = items.map(i => i.id).join(",");
+  if (ids === lastApprovalIds) return;  // don't wipe clicks/typing
+  lastApprovalIds = ids;
+  const wrap = document.getElementById("approvals");
+  if (!items.length) {
+    wrap.replaceChildren(el("div", "No pending approvals.", "empty"));
+    return;
   }
-  table.append(header);
-  for (const r of audit) {
-    const row = el('tr');
-    const decision = DECISIONS.has(r.decision) ? r.decision : '';
-    const payloadCell = el('td');
-    payloadCell.append(el('code', r.payload_json ?? ''));
-    row.append(
-      el('td', r.timestamp ?? '-'),
-      el('td', r.agent_id || '-'),
-      el('td', r.action ?? '-'),
-      el('td', r.decision ?? '-', decision),
-      el('td', r.rule_id || '-'),
-      payloadCell,
+  wrap.replaceChildren(...items.map(item => {
+    const box = el("div", undefined, "approval");
+    box.append(el("strong", `#${item.id} · ${item.action}`));
+    box.append(el("div",
+      `Agent: ${item.agent_id} · Rule: ${item.rule_id} · ` +
+      `Severity: ${item.severity} · ${item.created_at}`, "meta"));
+    box.append(el("div", item.reason || "", "meta"));
+    let payload = item.payload_json;
+    try { payload = JSON.stringify(JSON.parse(payload), null, 2); } catch {}
+    box.append(el("pre", payload));
+    const note = document.createElement("input");
+    note.placeholder = "Reviewer note (optional)";
+    const ok = el("button", "Approve", "approve");
+    ok.addEventListener("click",
+      () => resolveApproval(item.id, "APPROVED", note.value));
+    const no = el("button", "Reject", "reject");
+    no.addEventListener("click",
+      () => resolveApproval(item.id, "REJECTED", note.value));
+    box.append(note, ok, no);
+    return box;
+  }));
+}
+
+async function refreshLogs() {
+  const q = logFilter === "ALL" ? "/logs?limit=30"
+                                : `/logs?limit=30&decision=${logFilter}`;
+  const rows = await (await api(q)).json();
+  const body = document.getElementById("logs");
+  body.replaceChildren(...rows.map(r => {
+    const tr = document.createElement("tr");
+    const badge = el("span", r.decision, "badge " + r.decision);
+    const decisionCell = document.createElement("td");
+    decisionCell.append(badge);
+    tr.append(
+      el("td", (r.timestamp || "").replace("T", " ").slice(0, 19)),
+      el("td", r.agent_id || ""), el("td", r.action),
+      decisionCell, el("td", r.rule_id || "—"),
+      el("td", r.evaluation_ms ?? "—"),
+      el("td", r.payload_json || "", "payload"),
     );
-    table.append(row);
-  }
-  document.getElementById('audit').replaceChildren(table);
+    return tr;
+  }));
 }
-async function decide(id, verb){
-  await api(`/approvals/${encodeURIComponent(id)}/${verb}`, {method:'POST'}); refresh();
+
+function refresh() {
+  Promise.all([refreshStats(), refreshApprovals(), refreshLogs()])
+    .then(() => banner(""))
+    .catch(() => banner("Connection lost — retrying every 3s. " +
+                         "Shown data may be stale."));
 }
-refresh(); setInterval(refresh, 3000);
-</script></body></html>
+document.getElementById("filters").addEventListener("click", e => {
+  if (e.target.tagName !== "BUTTON") return;
+  logFilter = e.target.dataset.f;
+  for (const b of e.currentTarget.children)
+    b.classList.toggle("active", b === e.target);
+  refreshLogs();
+});
+document.getElementById("sb-send").addEventListener("click", async () => {
+  const action = document.getElementById("sb-action").value;
+  const text = document.getElementById("sb-input").value;
+  const payload = action === "run_sql" ? {sql: text} : {command: text};
+  const resp = await api("/evaluate", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({agent_id: "dashboard-sandbox", action, payload}),
+  });
+  const v = await resp.json();
+  document.getElementById("sb-result").textContent =
+    `${v.decision}${v.rule_id ? " · " + v.rule_id : ""}` +
+    `${v.approval_id ? " · approval #" + v.approval_id : ""}`;
+  refresh();
+});
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

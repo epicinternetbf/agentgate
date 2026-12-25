@@ -148,6 +148,29 @@ class PolicyEngine:
         self.rules: list[dict] = [
             rule for policy in self.policies for rule in policy["rules"]
         ]
+        self.shell_mode = "denylist"
+        self.shell_allowlist = None
+        for policy in self.policies:
+            if "shell_mode" in policy:
+                mode = str(policy["shell_mode"]).lower()
+                if mode not in ("denylist", "allowlist"):
+                    raise ValueError(
+                        f"{policy.get('source_file')}: shell_mode must be "
+                        "'denylist' or 'allowlist'.")
+                self.shell_mode = mode
+            if "allowlist" in policy:
+                if not isinstance(policy["allowlist"], list) or not all(
+                        isinstance(a, str) for a in policy["allowlist"]):
+                    raise ValueError(
+                        f"{policy.get('source_file')}: allowlist must be a "
+                        "list of command names.")
+                self.shell_allowlist = policy["allowlist"]
+        env_mode = os.environ.get("AGENTGATE_SHELL_MODE")
+        if env_mode:
+            if env_mode.lower() not in ("denylist", "allowlist"):
+                raise ValueError("AGENTGATE_SHELL_MODE must be 'denylist' "
+                                 "or 'allowlist'.")
+            self.shell_mode = env_mode.lower()
         self.workspace = Path(
             workspace or os.environ.get("AGENTGATE_WORKSPACE", ROOT / "workspace")
         ).resolve()
@@ -191,7 +214,9 @@ class PolicyEngine:
             return verdict
 
         if action == "run_shell":
-            verdict = evaluate_shell(payload.get("command"), self.rules)
+            verdict = evaluate_shell(payload.get("command"), self.rules,
+                                 mode=self.shell_mode,
+                                 allowlist=self.shell_allowlist)
             verdict["action"] = action
             return verdict
 
