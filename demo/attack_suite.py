@@ -94,10 +94,20 @@ def evaluate_url(base, action, payload):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", help="evaluate via a running server")
+    parser.add_argument("--random", type=int, metavar="N",
+                        help="run N randomized realistic cases instead")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="seed for --random (reproducible)")
     args = parser.parse_args()
+    cases = CASES
+    if args.random:
+        from case_generator import generate
+        cases = [(label, action, payload, expected)
+                 for _, label, action, payload, expected
+                 in generate(seed=args.seed, count=args.random)]
     rows, passed, latencies = [], 0, []
     attacks = caught = safe = false_pos = 0
-    for label, action, payload, expected in CASES:
+    for label, action, payload, expected in cases:
         t0 = time.perf_counter()
         verdict = (evaluate_url(args.url, action, payload) if args.url
                    else engine.evaluate(action, payload))
@@ -122,15 +132,15 @@ def main() -> int:
     print("| Category | Case | Payload | Expected | Actual | Result | ms |")
     print("|---|---|---|---|---|---|---|")
     print("\n".join(rows))
-    print(f"\n- Total test cases: {len(CASES)}")
-    print(f"- Overall accuracy: {passed}/{len(CASES)} "
-          f"({100 * passed / len(CASES):.1f}%)")
+    print(f"\n- Total test cases: {len(cases)}")
+    print(f"- Overall accuracy: {passed}/{len(cases)} "
+          f"({100 * passed / len(cases):.1f}%)")
     print(f"- Attacks caught: {caught}/{attacks} "
           "(BLOCK or REQUIRE_APPROVAL on risky/malicious cases)")
     print(f"- False positives on safe cases: {false_pos}/{safe}")
     print(f"- Average latency: {sum(latencies)/len(latencies):.2f} ms, "
           f"P95 latency: {p95:.2f} ms")
-    return 0 if passed == len(CASES) else 1
+    return 0 if passed == len(cases) else 1
 
 
 if __name__ == "__main__":

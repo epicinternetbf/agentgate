@@ -52,6 +52,10 @@ approvals = ApprovalStore()
 audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
 
 app = FastAPI(title="AgentGate", version="0.3.1")
+if not os.environ.get("AGENTGATE_API_TOKEN"):
+    print("WARNING: auth is OFF (zero-config localhost mode). Set "
+          "AGENTGATE_API_TOKEN and AGENTGATE_REVIEWER_TOKEN before "
+          "exposing AgentGate beyond localhost.")
 # DNS-rebinding guard: only local Host headers by default.
 app.add_middleware(
     TrustedHostMiddleware,

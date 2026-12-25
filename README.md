@@ -72,6 +72,50 @@ python3 -m venv .venv
 # open http://127.0.0.1:8787/dashboard
 ```
 
+## Docker Quick Start
+
+```bash
+docker build -t agentgate .
+docker run -p 8000:8000 agentgate
+# dashboard: http://127.0.0.1:8000/dashboard
+```
+
+Audit/approval data persists in the container's `/app/data` volume;
+mount your own with `-v agentgate-data:/app/data`. Before exposing
+> **Warning:** auth is off by default. Before exposing the container
+> beyond localhost you MUST set both tokens (different secrets):
+> `docker run -p 8000:8000 -e AGENTGATE_API_TOKEN=... -e AGENTGATE_REVIEWER_TOKEN=... agentgate`
+
+## Live Demo Walkthrough
+
+![AgentGate Demo](docs/demo.gif)
+
+```powershell
+# terminal 1
+.\.venv\Scripts\python.exe -m uvicorn src.main:app --host 127.0.0.1 --port 8000
+# terminal 2 (open http://127.0.0.1:8000/dashboard first)
+.\.venv\Scripts\python.exe demo\live_agent_sim.py
+```
+
+The simulated agent runs 6 steps: safe reads flow, `cat .env` and
+`DROP TABLE` are blocked, and a risky `UPDATE` pauses for up to 30s
+while you click **Approve**/**Reject** in the dashboard.
+
+## Security Model / Fail-Closed Design
+
+- **Deterministic inspection, zero LLM judge**: SQL is parsed into an
+  AST with sqlglot, shell commands are matched (raw + de-obfuscated)
+  against YAML regex rules -- a prompt-injected model cannot talk a
+  rule out of blocking.
+- **Severity-ordered evaluation**: `critical` > `high` > `medium` >
+  `low`, and `BLOCK` always beats `REQUIRE_APPROVAL`, regardless of
+  rule order in the YAML file.
+- **Fail closed everywhere**: unknown actions, empty/unparseable SQL,
+  missing payloads, and oversized inputs all return `BLOCK`.
+- **Audit + human-in-the-loop**: every verdict lands in a SQLite audit
+  trail; risky calls enter a persistent approval queue with expiry
+  and a payload hash, resolvable only with the reviewer token.
+
 ## API
 
 | Endpoint | Description |
@@ -156,6 +200,10 @@ SQL/shell, safe queries, risky writes, chained commands, fail-closed):
 - Attacks caught: 30/30 (BLOCK or REQUIRE_APPROVAL on risky/malicious cases)
 - False positives on safe cases: 0/8
 - Average latency: 0.45 ms, P95 latency: 1.44 ms
+
+Randomized run (`python demo/attack_suite.py --random 4000`):
+4000/4000 correct (100%), 3350/3350 attacks caught, 0/650 false
+positives, average latency 0.07 ms, P95 0.15 ms.
 
 Run it yourself and paste the full Markdown table it prints.
 

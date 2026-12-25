@@ -1,0 +1,16 @@
+__pycache__
+.venv
+*.db
+*.db-wal
+*.db-shm
+.git
+.github
+.pytest_cache
+data
+workspace
+tests
+demo/attack_suite.py
+demo/test_*.py
+demo/live_agent_sim.py
+*.md
+LICENSE

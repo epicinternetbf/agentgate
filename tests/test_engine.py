@@ -428,6 +428,14 @@ class TestApprovalHardening(unittest.TestCase):
         html = (ROOT / "demo" / "dashboard.html").read_text()
         self.assertNotIn("innerHTML", html)
 
+    def test_dashboard_queue_clears_after_last_resolve(self):
+        # Regression: empty-queue ids "" must not equal the reset
+        # sentinel, or the last resolved card stays on screen.
+        html = (ROOT / "demo" / "dashboard.html").read_text()
+        self.assertIn("let lastApprovalIds = null;", html)
+        self.assertIn("lastApprovalIds = null;", html)
+        self.assertNotIn('lastApprovalIds = "";', html)
+
     def test_reviewer_token_separation(self):
         # Live server (stdlib only): agent/no token cannot resolve,
         # reviewer token can.

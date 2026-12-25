@@ -98,7 +98,7 @@
 "use strict";
 // Agent-supplied values are untrusted: render only via textContent.
 let logFilter = "ALL";
-let lastApprovalIds = "";
+let lastApprovalIds = null;
 function banner(msg) {
   const b = document.getElementById("banner");
   b.hidden = !msg; b.textContent = msg || "";
@@ -162,7 +162,7 @@ async function resolveApproval(id, decision, note) {
     }
   }
   if (!resp.ok) banner(`Resolve failed (${resp.status}) — refresh and retry.`);
-  lastApprovalIds = "";
+  lastApprovalIds = null;
   refresh();
 }
 
