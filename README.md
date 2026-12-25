@@ -88,7 +88,7 @@ mount your own with `-v agentgate-data:/app/data`. Before exposing
 
 ## Live Demo Walkthrough
 
-![AgentGate Demo](docs/demo.gif)
+![AgentGate Demo](docs/demo.svg)
 
 ```powershell
 # terminal 1
