@@ -473,6 +473,9 @@ class TestApprovalHardening(unittest.TestCase):
             proc.terminate()
 
 
+@unittest.skipUnless(
+    __import__("importlib.util", fromlist=["util"]).find_spec("httpx"),
+    "httpx not installed (requirements-dev.txt)")
 class TestApprovalApiTestClient(unittest.TestCase):
     """Milestone 4: approval state machine via FastAPI TestClient."""
 
