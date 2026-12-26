@@ -14,7 +14,10 @@ executes, the proposed action is checked against version-controlled YAML
 policy rules and returns one of three verdicts: `ALLOW`, `BLOCK`, or
 `REQUIRE_APPROVAL`.
 
-![AgentGate Demo](docs/demo.svg)
+![AgentGate demo: policy verdicts ALLOW / BLOCK / REQUIRE_APPROVAL](docs/demo.gif)
+
+*10-second demo ([MP4](docs/demo.mp4)): an agent's tool calls checked
+against YAML policy — allowed, blocked, and held for human approval.*
 
 </div>
 
@@ -486,6 +489,19 @@ LLM in policy evaluation, and the fail-closed design must be preserved.
 - **Policy bypasses** are bugs, not embarrassments — please report them
   the same way, with a concrete proof-of-concept payload.
 - **Security-sensitive reports:** see [SECURITY.md](SECURITY.md).
+
+## The agent suite
+
+AgentGate is one of four synced, zero-cost, local-first projects for
+safe AI agents. They share `run_id`/`agent_id` and a common event
+envelope, with no hard cross-repo dependencies:
+
+1. [agent-replay](https://github.com/epicinternetbf/agent-replay) —
+   deterministic replay & time-travel debugger (records AgentGate
+   verdicts as first-class trace events).
+2. **AgentGate** (this repo) — Policy-as-Code firewall.
+3. Runaway Token & Retry Circuit Breaker — planned.
+4. Verifiable Goal-Completion Harness with Auto-Rollback — planned.
 
 ## License
 
