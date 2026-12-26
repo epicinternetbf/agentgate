@@ -289,7 +289,7 @@ document.getElementById("gw-send").addEventListener("click", async () => {
 });
 api("/health").then(r => r.json()).then(h => {
   if (h.gateway) document.getElementById("gw-info").textContent =
-    `Gateway: ${h.gateway.dialect} · ${h.gateway.database}` +
+    `Gateway: ${h.gateway.dialect}` +
     `${h.gateway.demo ? " (seeded demo DB)" : ""}` +
     `${h.gateway.readonly ? " · read-only" : ""}. Reads run immediately; ` +
     "writes wait in the approval queue above.";

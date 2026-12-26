@@ -135,7 +135,9 @@ class AuditLogger:
         """Summary counts and block rate across all recorded decisions."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT decision, COUNT(*) AS n FROM audit_logs GROUP BY decision"
+                "SELECT decision, COUNT(*) AS n FROM audit_logs "
+                "WHERE action NOT LIKE 'gateway!_%' ESCAPE '!' "
+                "GROUP BY decision"
             ).fetchall()
         counts = {row["decision"]: row["n"] for row in rows}
         total = sum(counts.values())

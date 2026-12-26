@@ -105,6 +105,40 @@ def _base_programs(normalized: str) -> list[str]:
     return programs
 
 
+_GIT_READONLY = {"status", "log", "diff", "show", "branch", "remote",
+                 "rev-parse", "ls-files", "blame", "describe"}
+_SENSITIVE_PATH = re.compile(
+    r"(?:^|\s)(?:/etc(?:/|\s|$)|/root(?:/|\s|$)|/home(?:/|\s|$)|~(?:/|\s|$)|\.\./|[A-Za-z]:\\)", re.I)
+
+
+def _allowlist_argument_violation(normalized: str) -> bool:
+    """True if an allowlisted program is used dangerously."""
+    for segment in re.split(r"&&|\|\||;|\||\n", normalized):
+        tokens = segment.strip().split()
+        while tokens and re.fullmatch(r"[A-Za-z_]\w*=\S*", tokens[0]):
+            tokens.pop(0)
+        if not tokens:
+            continue
+        prog = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        prog = prog[:-4] if prog.endswith(".exe") else prog
+        args = tokens[1:]
+        if prog == "pytest":
+            return True  # runs arbitrary test code
+        if prog == "git":
+            if any(a.startswith("-c") for a in args):
+                return True  # -c core.sshCommand=... etc.
+            sub = next((a for a in args if not a.startswith("-")), "")
+            if sub not in _GIT_READONLY:
+                return True
+        if prog in ("cat", "head", "tail", "grep", "rg", "find", "ls",
+                    "dir", "type", "gc", "get-content", "gci",
+                    "get-childitem", "select-string", "wc", "sort",
+                    "uniq", "diff", "stat", "file", "du"):
+            if _SENSITIVE_PATH.search(" " + " ".join(args)):
+                return True
+    return False
+
+
 def evaluate_shell(command: Any, rules: list[dict], mode: str = "denylist",
                    allowlist: Any = None) -> dict:
     """Evaluate ``command`` against the loaded ``run_shell`` rules.
@@ -173,8 +207,11 @@ def evaluate_shell(command: Any, rules: list[dict], mode: str = "denylist",
         allowed = {str(a).lower() for a in (allowlist or DEFAULT_ALLOWLIST)}
         programs = _base_programs(normalized)
         # Redirects write files: never auto-allow, even for echo/cat.
+        # Program name alone is not enough: cat/git/find/pytest with
+        # the wrong arguments read secrets, push code, or run code.
         if programs and all(prog in allowed for prog in programs) \
-                and ">" not in normalized:
+                and ">" not in normalized \
+                and not _allowlist_argument_violation(normalized):
             return _verdict(
                 "ALLOW", None, "low",
                 "Allowlisted read-only command; allowed.", None, started,

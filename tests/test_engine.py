@@ -318,7 +318,7 @@ class TestAllowlistMode(unittest.TestCase):
             expected, cmd)
 
     def test_allowlisted_readonly_allowed(self):
-        for cmd in ("ls -la", "git status", "pytest -q", "cat README.md"):
+        for cmd in ("ls -la", "git status", "cat README.md"):
             self.check(cmd, "ALLOW")
 
     def test_unknown_requires_approval(self):

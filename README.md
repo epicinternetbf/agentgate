@@ -102,7 +102,8 @@ layer enforces them inside your own sandbox.
      bounding a delete.
    - **Shell** commands are normalized (quote/escape splitting, `$IFS`,
      split flags) and matched against severity-ordered rules. In
-     allowlist mode, only known read-only programs pass unattended.
+     allowlist mode, only known read-only programs with safe arguments pass
+  unattended (`pytest`, `git push`, `cat /etc/shadow` need approval).
    - **Files** are confined to a workspace sandbox; secret paths are
      blocked outright.
 4. Rules are evaluated by severity (`critical` > `high` > `medium` >
@@ -356,6 +357,11 @@ zero configuration on localhost.
 | `AGENTGATE_SHELL_MODE` | `denylist` | Set to `allowlist` for allowlist shell mode |
 | `AGENTGATE_APPROVAL_TTL_SECONDS` | `900` | Approval expiry |
 | `AGENTGATE_MAX_PENDING_PER_AGENT` | `20` | Pending-approval cap per agent |
+| `AGENTGATE_MAX_PENDING_TOTAL` | `100` | Global pending-approval cap |
+| `AGENTGATE_APPROVAL_EXECUTION_TTL_SECONDS` | `900` | Window to execute an approved approval |
+| `AGENTGATE_RATE_LIMIT_PER_MINUTE` | `600` | Per-client request rate limit |
+| `AGENTGATE_MAX_BODY_BYTES` | `1048576` | Request body size cap |
+| `AGENTGATE_REQUIRE_DATABASE_URL` | unset | `1` refuses to serve the demo DB |
 | `AGENTGATE_AUDIT_RETENTION_DAYS` | unset | Prune audit rows older than N days |
 | `AGENTGATE_REDACT_PAYLOADS` | unset | `1` stores only a SHA-256 of audit payloads |
 | `AGENTGATE_ALLOWED_HOSTS` | localhost | Host-header allowlist (DNS-rebinding guard) |
@@ -397,7 +403,7 @@ paths, casing, spacing, and comment noise.
 - False positives on safe cases: 0/650
 - Average latency: 0.07 ms, P95 latency: 0.15 ms
 
-Run the full test suite (263 tests, including 200 randomized cases):
+Run the full test suite (308 tests, including 200 randomized cases):
 
 ```bat
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt

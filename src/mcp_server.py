@@ -120,8 +120,10 @@ def handle(message: dict) -> dict | None:
     method = message.get("method", "")
     msg_id = message.get("id")
     if method == "initialize":
+        _params = message.get("params")
         result = {
-            "protocolVersion": (message.get("params") or {}).get(
+            "protocolVersion": (_params if isinstance(_params, dict)
+                                else {}).get(
                 "protocolVersion", "2024-11-05"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "agentgate", "version": "0.4.0"},
@@ -129,9 +131,13 @@ def handle(message: dict) -> dict | None:
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
-        params = message.get("params") or {}
-        outcome = call_tool(params.get("name", ""),
-                            params.get("arguments") or {})
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        outcome = call_tool(params.get("name", ""), arguments)
         result = {
             "content": [{"type": "text",
                          "text": json.dumps(outcome, indent=2)}],

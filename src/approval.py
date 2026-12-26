@@ -64,6 +64,16 @@ class ApprovalStore:
             or os.environ.get("AGENTGATE_AUDIT_DB")
             or ROOT / "data" / "audit_logs.db"
         )
+        # Fail fast on bad config instead of 500ing at request time.
+        for var in ("AGENTGATE_APPROVAL_TTL_SECONDS",
+                    "AGENTGATE_APPROVAL_EXECUTION_TTL_SECONDS"):
+            raw = os.environ.get(var)
+            if raw is not None:
+                try:
+                    if int(raw) <= 0:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"{var} must be a positive integer")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         with closing(self._connect()) as conn, conn:
@@ -121,6 +131,8 @@ class ApprovalStore:
                         verdict) -> int:
         with self._lock, closing(self._connect()) as conn, conn:
             payload_json = json.dumps(payload, default=str, sort_keys=True)
+            if len(payload_json) > 65_536:
+                raise ValueError("approval payload exceeds 65536 characters")
             ttl = int(os.environ.get(
                 "AGENTGATE_APPROVAL_TTL_SECONDS", "900"))
             expires = (datetime.now(timezone.utc)
@@ -201,11 +213,18 @@ class ApprovalStore:
         replayed to run the same write twice."""
         with self._lock, closing(self._connect()) as conn, conn:
             self._expire_stale(conn)
+            # An approval is not a blank cheque forever: it must be
+            # executed within the execution TTL of being approved.
+            exec_ttl = int(os.environ.get(
+                "AGENTGATE_APPROVAL_EXECUTION_TTL_SECONDS", "900"))
+            deadline = (datetime.now(timezone.utc)
+                        - timedelta(seconds=exec_ttl)).isoformat().replace(
+                            "+00:00", "Z")
             cursor = conn.execute(
                 "UPDATE pending_approvals SET executed_at = ?"
                 " WHERE id = ? AND status = 'APPROVED'"
-                " AND executed_at IS NULL",
-                (_now(), approval_id))
+                " AND executed_at IS NULL AND resolved_at >= ?",
+                (_now(), approval_id, deadline))
             row = conn.execute(
                 "SELECT * FROM pending_approvals WHERE id = ?",
                 (approval_id,)).fetchone()
@@ -213,6 +232,8 @@ class ApprovalStore:
                 return None
             if cursor.rowcount == 0:
                 state = ("already executed" if row["executed_at"]
+                         else "approval execution window expired"
+                         if row["status"] == "APPROVED"
                          else row["status"])
                 raise AlreadyResolvedError(
                     f"approval {approval_id} cannot execute: {state}")

@@ -42,6 +42,8 @@ _STATEMENT_NODES: list[tuple[type, str]] = [
     (exp.Alter, "ALTER"),
     (exp.Create, "CREATE"),
     (exp.Merge, "MERGE"),
+    (exp.Show, "SELECT"),       # SHOW TABLES / SHOW CREATE TABLE ...
+    (exp.Describe, "SELECT"),   # DESCRIBE users
 ]
 
 # Statement types the engine recognises even when no rule matches them.
@@ -260,6 +262,20 @@ def inspect_sql(sql: str, dialect: str | None = None) -> SqlReport:
     seen: list[str] = []
 
     for top in parsed:
+        # SHOW ... INTO OUTFILE writes a file: never a plain read.
+        if isinstance(top, exp.Show) and top.args.get("into_outfile"):
+            report.statements.append("CREATE")
+            continue
+        # EXPLAIN <select> is a read; EXPLAIN ANALYZE executes, so
+        # only the plain form over a SELECT is recognised.
+        if isinstance(top, exp.Command) and \
+                str(top.this).upper() == "EXPLAIN":
+            inner = str(top.args.get("expression") or "")
+            inner = inner.strip().strip("'")
+            if inner.upper().startswith("SELECT") and \
+                    "ANALYZE" not in inner.upper().split("SELECT")[0]:
+                report.statements.append("SELECT")
+                continue
         top_name = _statement_name(top)
         if top_name is None:
             # e.g. GRANT / PRAGMA / ATTACH / a bare command. Record the
@@ -279,6 +295,14 @@ def inspect_sql(sql: str, dialect: str | None = None) -> SqlReport:
             if isinstance(child, exp.Select) and child.args.get("into"):
                 if "CREATE" not in names:  # SELECT ... INTO creates a table
                     names.append("CREATE")
+            if isinstance(child, exp.Dot) and isinstance(
+                    child.expression, exp.Func):
+                # Schema-qualified call, e.g. UTL_HTTP.REQUEST(...):
+                # the qualifier is the dangerous part, not REQUEST.
+                qualifier = child.this.name.lower() if hasattr(
+                    child.this, "name") else ""
+                if qualifier and qualifier not in report.functions:
+                    report.functions.append(qualifier)
             if isinstance(child, exp.Func):
                 fname = child.sql(dialect="").split("(", 1)[0].strip().lower()
                 # Anonymous nodes carry the raw name; named funcs use key.

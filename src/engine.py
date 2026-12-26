@@ -45,7 +45,10 @@ KNOWN_CONDITION_TYPES = {
 
 SECRET_PATH = re.compile(
     r"(^|[/\\])(\.env(?!\.example(?:$|[/\\]))(\.[^/\\]*)?|\.ssh|\.aws|\.kube|"
-    r"id_rsa|id_ed25519|credentials\.json|[^/\\]*\.(pem|key))($|[/\\])",
+    r"\.git|\.docker|\.gnupg|\.azure|gcloud|\.npmrc|\.netrc|\.pypirc|"
+    r"id_rsa|id_ed25519|credentials(\.[^/\\]*)?|"
+    r"(?:[^/\\]*[-_.])?(?:token|secret|password)(?:[-_.][^/\\]*)?|"
+    r"[^/\\]*\.(pem|key))($|[/\\])",
     re.I,
 )
 
@@ -72,8 +75,13 @@ def load_policies(policies_dir: str | Path) -> list[dict]:
         if not isinstance(document, dict) or not isinstance(document.get("rules"), list):
             raise ValueError(f"{path.name}: expected a mapping with a 'rules' list.")
 
+        seen_ids = set()
         for rule in document["rules"]:
             _validate_rule(rule, path.name)
+            if rule["id"] in seen_ids:
+                raise ValueError(
+                    f"{path.name}: duplicate rule id {rule['id']!r}.")
+            seen_ids.add(rule["id"])
         document.setdefault("name", path.stem)
         document["source_file"] = path.name
         policies.append(document)
@@ -89,6 +97,17 @@ def _validate_rule(rule: Any, source: str) -> None:
     for key in ("id", "action", "decision"):
         if not rule.get(key):
             raise ValueError(f"{source}: rule {rule.get('id', '?')!r} is missing {key!r}.")
+    if rule["action"] not in KNOWN_ACTIONS:
+        # A typo'd action would load silently and never match --
+        # fail closed at startup instead of failing open at runtime.
+        raise ValueError(
+            f"{source}: rule {rule['id']!r} has unknown action "
+            f"{rule['action']!r} (expected one of {sorted(KNOWN_ACTIONS)}).")
+    if str(rule.get("severity", "medium")).lower() not in (
+            "critical", "high", "medium", "low"):
+        raise ValueError(
+            f"{source}: rule {rule['id']!r} has unknown severity "
+            f"{rule.get('severity')!r}.")
     if rule["decision"] not in DECISIONS:
         raise ValueError(
             f"{source}: rule {rule['id']!r} has unknown decision "
@@ -280,12 +299,12 @@ class PolicyEngine:
             raw = payload.get("path")
             if not isinstance(raw, str) or not raw.strip():
                 return True  # missing path: fail closed, never ALLOW
-            return bool(SECRET_PATH.search(raw))
+            return bool(SECRET_PATH.search(raw.replace("\\", "/")))
         if condition_type == "file_outside_workspace":
             raw = payload.get("path")
             if not isinstance(raw, str) or not raw.strip():
                 return True
-            target = Path(raw)
+            target = Path(raw.replace("\\", "/"))
             if not target.is_absolute():
                 target = self.workspace / target
             try:

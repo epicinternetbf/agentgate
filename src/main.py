@@ -42,16 +42,21 @@ exposing this beyond localhost.
 """
 from __future__ import annotations
 
+import asyncio
+import collections
+import json
 import os
 import secrets
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from .approval import AlreadyResolvedError, ApprovalStore
 from .engine import ALLOW, BLOCK, REQUIRE_APPROVAL, PolicyEngine
@@ -60,6 +65,30 @@ from .logger import AuditLogger
 
 ROOT = Path(__file__).resolve().parent.parent
 
+def _validate_config() -> None:
+    """Fail fast on malformed numeric config, not with a 500 later."""
+    for var in ("AGENTGATE_MAX_PENDING_PER_AGENT",
+                "AGENTGATE_MAX_PENDING_TOTAL",
+                "AGENTGATE_RATE_LIMIT_PER_MINUTE",
+                "AGENTGATE_MAX_BODY_BYTES"):
+        raw = os.environ.get(var)
+        if raw is not None:
+            try:
+                if int(raw) <= 0:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"{var} must be a positive integer")
+
+
+_validate_config()
+# Parsed once at startup: a bad value fails fast here, never as a
+# 500 mid-request, and runtime env edits cannot crash handlers.
+MAX_PENDING_PER_AGENT = int(os.environ.get(
+    "AGENTGATE_MAX_PENDING_PER_AGENT", "20"))
+MAX_PENDING_TOTAL = int(os.environ.get("AGENTGATE_MAX_PENDING_TOTAL", "100"))
+RATE_LIMIT_PER_MINUTE = int(os.environ.get(
+    "AGENTGATE_RATE_LIMIT_PER_MINUTE", "600"))
+MAX_BODY_BYTES = int(os.environ.get("AGENTGATE_MAX_BODY_BYTES", "1048576"))
 engine = PolicyEngine()
 approvals = ApprovalStore()
 audit = AuditLogger()  # data/audit_logs.db, or $AGENTGATE_AUDIT_DB
@@ -70,6 +99,10 @@ if not os.environ.get("AGENTGATE_API_TOKEN"):
     print("WARNING: auth is OFF (zero-config localhost mode). Set "
           "AGENTGATE_API_TOKEN and AGENTGATE_REVIEWER_TOKEN before "
           "exposing AgentGate beyond localhost.")
+elif not os.environ.get("AGENTGATE_REVIEWER_TOKEN"):
+    print("WARNING: AGENTGATE_REVIEWER_TOKEN is not set -- the API "
+          "token can resolve approvals, so an agent could approve "
+          "its own risky calls. Set a separate reviewer token.")
 # DNS-rebinding guard: only local Host headers by default.
 app.add_middleware(
     TrustedHostMiddleware,
@@ -97,6 +130,40 @@ def is_authorized(authorization: str | None, token: str | None) -> bool:
     if scheme.lower() != "bearer" or not presented:
         return False
     return secrets.compare_digest(presented, token)
+
+
+_rate_hits: dict[str, collections.deque] = collections.defaultdict(
+    collections.deque)
+
+
+@app.middleware("http")
+async def guardrails(request: Request, call_next):
+    """Body-size cap, per-client rate limit, request ID + JSON log."""
+    request_id = uuid.uuid4().hex[:12]
+    max_body = MAX_BODY_BYTES
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > max_body:
+        return JSONResponse({"detail": "request body too large"},
+                            status_code=413)
+    if request.url.path != "/health":
+        limit = RATE_LIMIT_PER_MINUTE
+        client = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        hits = _rate_hits[client]
+        while hits and hits[0] < now - 60:
+            hits.popleft()
+        if len(hits) >= limit:
+            return JSONResponse({"detail": "rate limit exceeded"},
+                                status_code=429)
+        hits.append(now)
+    started = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    print(json.dumps({
+        "request_id": request_id, "method": request.method,
+        "path": request.url.path, "status": response.status_code,
+        "ms": round((time.perf_counter() - started) * 1000, 2)}))
+    return response
 
 
 @app.middleware("http")
@@ -133,14 +200,32 @@ class EvaluateRequest(BaseModel):
     action: str = Field(max_length=64)
     payload: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("payload")
+    @classmethod
+    def _payload_size(cls, value: dict) -> dict:
+        if len(json.dumps(value, default=str)) > 65_536:
+            raise ValueError("payload exceeds 65536 characters")
+        return value
+
 
 @app.get("/health")
 def health() -> dict:
+    try:
+        gateway.execute("SELECT 1", max_rows=1)
+        gateway_ok = True
+    except Exception:
+        gateway_ok = False
+    try:
+        audit.get_stats()
+        audit_ok = True
+    except Exception:
+        audit_ok = False
     return {
-        "status": "ok",
+        "status": "ok" if gateway_ok and audit_ok else "degraded",
         "policy_count": engine.policy_count,
         "rule_count": engine.rule_count,
-        "gateway": gateway.status(),
+        "gateway": {**gateway.status(), "reachable": gateway_ok},
+        "audit_ok": audit_ok,
     }
 
 
@@ -160,7 +245,11 @@ def _evaluate_and_log(agent_id: str, action: str, payload: dict) -> dict:
     verdict = engine.evaluate(req.action, req.payload)
     approval_id = None
     if verdict["decision"] == REQUIRE_APPROVAL:
-        cap = int(os.environ.get("AGENTGATE_MAX_PENDING_PER_AGENT", "20"))
+        cap = MAX_PENDING_PER_AGENT
+        total_cap = MAX_PENDING_TOTAL
+        if approvals.pending_count() >= total_cap:
+            raise HTTPException(
+                status_code=429, detail="approval queue is full")
         if approvals.pending_for_agent(req.agent_id) >= cap:
             raise HTTPException(
                 status_code=429,
@@ -210,7 +299,7 @@ class RunSqlRequest(BaseModel):
 
     agent_id: str = Field(default="unknown-agent", max_length=128)
     sql: str = Field(max_length=20_000)
-    params: list[Any] | None = None
+    params: list[Any] | None = Field(default=None, max_length=1000)
     max_rows: int | None = Field(default=None, ge=1, le=10_000)
     # >0: wait up to this many seconds for a human decision, then
     # execute automatically if approved (handy for agents and MCP).
@@ -240,14 +329,31 @@ def _execute(agent_id: str, sql: str, params: list | None,
                        {"sql": sql, "dialect": gateway.dialect},
                        {"decision": ALLOW, "rule_id": "gateway-executed",
                         "severity": "low",
-                        "reason": f"Executed; {result['row_count']} row(s).",
-                        "evaluation_ms": result["execution_ms"]})
+                        "reason": f"Executed; {result['row_count']} row(s) "
+                                  f"in {result['execution_ms']} ms."})
     return {"executed": True, **result}
 
 
 def _execute_approval(agent_id: str, approval_id: int,
                       max_rows: int | None) -> dict:
     """Claim + execute an APPROVED run_sql approval, exactly once."""
+    existing = approvals.get_approval(approval_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="approval not found")
+    if gateway.readonly:
+        payload0 = existing.get("payload") or {}
+        preview = engine.evaluate("run_sql", {
+            "sql": payload0.get("sql", ""), "dialect": gateway.dialect})
+        if set(preview.get("statement_types") or []) - {"SELECT"}:
+            audit.log_decision(agent_id, "gateway_execute", payload0,
+                               {"decision": BLOCK,
+                                "rule_id": "gateway-readonly",
+                                "severity": "high",
+                                "reason": "Gateway is read-only."})
+            return {"executed": False, "approval_id": approval_id,
+                    "decision": BLOCK, "rule_id": "gateway-readonly",
+                    "reason": "Gateway is read-only "
+                              "(AGENTGATE_GATEWAY_READONLY=1)."}
     try:
         item = approvals.claim_execution(approval_id)
     except AlreadyResolvedError as exc:
@@ -275,37 +381,51 @@ def _execute_approval(agent_id: str, approval_id: int,
 
 
 @app.post("/tools/run_sql")
-def run_sql_tool(req: RunSqlRequest) -> dict:
+async def run_sql_tool(req: RunSqlRequest) -> dict:
     payload = {"sql": req.sql, "params": req.params,
                "dialect": gateway.dialect, "via": "gateway"}
-    verdict = _evaluate_and_log(req.agent_id, "run_sql", payload)
+    if gateway.readonly:
+        # Check BEFORE _evaluate_and_log: a readonly write must not
+        # create an approval that could later be executed.
+        preview = engine.evaluate("run_sql", payload)
+        if preview["decision"] != BLOCK and \
+                set(preview.get("statement_types") or []) - {"SELECT"}:
+            verdict = {**preview, "decision": BLOCK,
+                       "rule_id": "gateway-readonly",
+                       "reason": "Gateway is read-only "
+                                 "(AGENTGATE_GATEWAY_READONLY=1)."}
+            audit_id = audit.log_decision(
+                req.agent_id, "run_sql", payload, verdict)
+            return {"executed": False, "agent_id": req.agent_id,
+                    "audit_id": audit_id, **verdict}
+    verdict = await run_in_threadpool(
+        _evaluate_and_log, req.agent_id, "run_sql", payload)
     if verdict["decision"] == BLOCK:
         return {"executed": False, **verdict}
-    if gateway.readonly and set(verdict.get("statement_types") or []) \
-            - {"SELECT"}:
-        return {"executed": False, **verdict, "decision": BLOCK,
-                "rule_id": "gateway-readonly",
-                "reason": "Gateway is read-only "
-                          "(AGENTGATE_GATEWAY_READONLY=1)."}
     if verdict["decision"] == ALLOW:
-        return {**verdict, **_execute(req.agent_id, req.sql, req.params,
-                                       req.max_rows, verdict)}
+        outcome = await run_in_threadpool(
+            _execute, req.agent_id, req.sql, req.params,
+            req.max_rows, verdict)
+        return {**verdict, **outcome}
     # REQUIRE_APPROVAL: optionally wait for the human, then execute.
+    # asyncio.sleep, not time.sleep: waiting must not hold a
+    # threadpool thread hostage (dashboard resolve needs threads).
     approval_id = verdict["approval_id"]
     deadline = time.monotonic() + req.wait_seconds
     while True:
         item = approvals.get_approval(approval_id)
         status = item["status"] if item else "EXPIRED"
         if status == "APPROVED":
-            return {**verdict, **_execute_approval(
-                req.agent_id, approval_id, req.max_rows)}
+            outcome = await run_in_threadpool(
+                _execute_approval, req.agent_id, approval_id, req.max_rows)
+            return {**verdict, **outcome}
         if status in ("REJECTED", "EXPIRED") or \
                 time.monotonic() >= deadline:
             return {"executed": False, **verdict,
                     "approval_status": status, "status": status,
                     "hint": "Poll GET /approvals/{id}; after approval, "
                             "POST /approvals/{id}/execute runs it once."}
-        time.sleep(0.5)
+        await asyncio.sleep(0.5)
 
 
 @app.post("/approvals/{approval_id}/execute")
@@ -317,7 +437,12 @@ def execute_approval_endpoint(approval_id: int,
 @app.get("/tools/schema")
 def schema_tool() -> dict:
     try:
-        return gateway.schema()
+        result = gateway.schema()
+        audit.log_decision("schema", "gateway_schema",
+                           {"dialect": gateway.dialect},
+                           {"decision": ALLOW, "rule_id": "gateway-schema",
+                            "severity": "low", "reason": "Schema listed."})
+        return result
     except GatewayError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

@@ -90,6 +90,17 @@ class DatabaseGateway:
     def __init__(self, url: str | None = None) -> None:
         self.url = url or os.environ.get("AGENTGATE_DATABASE_URL") or ""
         self.demo = not self.url
+        if self.demo and os.environ.get(
+                "AGENTGATE_REQUIRE_DATABASE_URL", "").lower() in (
+                "1", "true", "yes"):
+            raise GatewayError(
+                "AGENTGATE_DATABASE_URL is required "
+                "(AGENTGATE_REQUIRE_DATABASE_URL=1) but not set; "
+                "refusing to serve the demo database.")
+        if self.demo:
+            print("WARNING: AGENTGATE_DATABASE_URL is not set -- "
+                  "serving the seeded DEMO database. Set it to guard "
+                  "a real database.")
         if self.demo:
             demo_path = os.environ.get("AGENTGATE_DEMO_DB") or str(
                 ROOT / "data" / "demo.db")
@@ -106,16 +117,23 @@ class DatabaseGateway:
         # Database name only -- never host/user/password -- for /health.
         self.database = Path(unquote(parsed.path)).name or "database"
         self.max_rows = max(1, int(os.environ.get("AGENTGATE_MAX_ROWS", "500")))
-        self.timeout = float(os.environ.get(
-            "AGENTGATE_QUERY_TIMEOUT_SECONDS", "10"))
+        try:
+            self.timeout = float(os.environ.get(
+                "AGENTGATE_QUERY_TIMEOUT_SECONDS", "10"))
+            if self.timeout <= 0:
+                raise ValueError
+        except ValueError:
+            raise GatewayError(
+                "AGENTGATE_QUERY_TIMEOUT_SECONDS must be positive")
         self.readonly = os.environ.get(
             "AGENTGATE_GATEWAY_READONLY", "").lower() in ("1", "true", "yes")
         if self.demo:
             self._seed_demo()
 
     def status(self) -> dict:
+        # No database name/host/user: /health is public.
         return {"enabled": True, "dialect": self.dialect,
-                "database": self.database, "demo": self.demo,
+                "demo": self.demo,
                 "readonly": self.readonly, "max_rows": self.max_rows}
 
     # -- connections ---------------------------------------------------
